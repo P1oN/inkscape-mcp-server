@@ -408,14 +408,16 @@ impl Bus {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
-    fn fixture(mode: &str) -> (tempfile::TempDir, Bus, PathBuf) {
+    pub(crate) fn fixture(mode: &str, backend: &str) -> (tempfile::TempDir, Bus, PathBuf) {
         let root = tempfile::tempdir().unwrap();
-        let binary = crate::native_test_fixture::install(root.path(), mode, "bus");
+        let binary = crate::native_test_fixture::install(root.path(), mode, backend);
         let log = root.path().join("calls.jsonl");
-        let bus = Bus::new(binary, Duration::from_secs(1), 8192);
+        // The first probe starts a fresh executable alongside other parallel fixtures.
+        // Give it a bounded startup budget independent of intentional action timeouts.
+        let bus = Bus::new(binary, Duration::from_secs(5), 8192);
         (root, bus, log)
     }
     fn calls(log: &PathBuf) -> Vec<Value> {
@@ -453,7 +455,7 @@ mod tests {
     }
     #[test]
     fn owner_is_pinned_for_all_actions_context_and_introspection_never_activated() {
-        let (_root, mut bus, log) = fixture("normal");
+        let (_root, mut bus, log) = fixture("normal", "bus");
         bus.connect().unwrap();
         bus.describe(Action::Insert).unwrap();
         bus.activate(Action::ZoomPage, Parameter::Empty, Target::Window(17))
@@ -497,7 +499,7 @@ mod tests {
     }
     #[test]
     fn context_replies_bind_validated_identity_through_the_pinned_owner() {
-        let (_root, mut bus, log) = fixture("context-data");
+        let (_root, mut bus, log) = fixture("context-data", "bus");
         bus.connect().unwrap();
         let active = crate::live_context::read(&mut bus).unwrap();
         let documents = crate::live_context::list(&mut bus).unwrap();
@@ -513,9 +515,12 @@ mod tests {
     }
     #[test]
     fn missing_or_bad_owner_never_sends_a_call_to_the_application() {
-        for mode in ["unowned", "bad-owner"] {
-            let (_root, mut bus, log) = fixture(mode);
-            assert!(bus.connect().is_err());
+        for (mode, message) in [
+            ("unowned", "Inkscape rejected a DBus request"),
+            ("bad-owner", "Inkscape did not answer on the session bus"),
+        ] {
+            let (_root, mut bus, log) = fixture(mode, "bus");
+            assert_eq!(bus.connect(), Err(Error::Connection(message)), "{mode}");
             assert!(!bus.is_connected());
             assert_eq!(calls(&log).len(), 1);
         }
@@ -524,8 +529,19 @@ mod tests {
     #[test]
     fn mutations_are_uncertain_on_timeout_failure_or_truncated_stdout_without_retry() {
         for mode in ["timeout", "failed", "capped"] {
-            let (_root, mut bus, log) = fixture(mode);
+            let (root, mut bus, log) = fixture(mode, "bus");
+            if mode == "timeout" {
+                // A slow read-only handshake must finish before we test the action deadline.
+                std::fs::write(
+                    root.path().join("probe-control.json"),
+                    br#"{"delay_action":"org.gtk.Actions.List","delay_ms":1200}"#,
+                )
+                .unwrap();
+            }
             bus.connect().unwrap();
+            if mode == "timeout" {
+                bus.timeout = Duration::from_secs(1);
+            }
             assert_eq!(
                 bus.activate(
                     Action::ObjectProperty,
@@ -536,9 +552,14 @@ mod tests {
             );
             assert!(!bus.is_connected());
             assert!(matches!(bus.list(), Err(Error::NotAvailable)));
-            assert_eq!(calls(&log).len(), 3);
+            let trace = calls(&log);
+            assert_eq!(trace.len(), 3, "{mode}");
+            assert_eq!(trace[0][7], "org.freedesktop.DBus.GetNameOwner");
+            assert_eq!(trace[1][7], "org.gtk.Actions.List");
+            assert_eq!(trace[2][7], "org.gtk.Actions.Activate");
+            assert_eq!(trace[2][8], "object-set-property");
         }
-        let (_root, mut bus, log) = fixture("context-changed");
+        let (_root, mut bus, log) = fixture("context-changed", "bus");
         bus.connect().unwrap();
         let id = Identity::new(
             "12345678-1234-1234-1234-123456789abc",
