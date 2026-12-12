@@ -185,55 +185,99 @@ fn text_release<'a>(instructions: &'a InstructionManifest, distribution: &'a str
     }
 }
 
+enum ComponentChoice {
+    Keep(String),
+    Replace(String),
+    Manual,
+}
+
+impl ComponentChoice {
+    fn changes(&self) -> bool {
+        matches!(self, Self::Replace(_))
+    }
+
+    fn plan(&self, from: &str, target: &str) -> Value {
+        let reason = match self {
+            Self::Keep(reason) | Self::Replace(reason) => reason.as_str(),
+            Self::Manual => "Local build. Select a version with --release to replace it.",
+        };
+        let mut row = json!({
+            "from":from, "to":if self.changes() { target } else { from },
+            "changes":self.changes(), "reason":reason
+        });
+        if matches!(self, Self::Manual) {
+            row["manual_update"] = json!(true);
+        }
+        row
+    }
+
+    fn instruction_plan(&self, from: &InstructionManifest, target: &InstructionManifest) -> Value {
+        let mut row = self.plan(&from.version, &target.version);
+        row["from_content"] = json!(from.content_id);
+        row["to_content"] = json!(if self.changes() {
+            &target.content_id
+        } else {
+            &from.content_id
+        });
+        row
+    }
+}
+
 fn choose_component(
     requested: bool,
     differs: bool,
     installed: Option<&str>,
     candidate: &str,
     explicit: bool,
-) -> (bool, String) {
+) -> ComponentChoice {
+    use ComponentChoice::{Keep, Manual, Replace};
     if !requested {
-        return (false, "Not selected".into());
+        return Keep("Not selected".into());
     }
     if !differs {
-        return (false, "Already installed".into());
+        return Keep("Already installed".into());
+    }
+    // A signed local candidate may come from a revision ahead of every release.
+    // Only an explicitly selected release may replace it, even in a mixed pair.
+    if installed == Some("local-candidate") {
+        return if explicit {
+            Replace("Explicit replacement of a local build".into())
+        } else {
+            Manual
+        };
     }
     // Older signed Managers recorded only "bundled". This is a published
     // build of unknown age, unlike an explicitly local development checkout.
     let Some(installed) = installed.filter(|tag| *tag != "bundled") else {
-        return (
-            explicit,
-            if explicit {
-                "Explicit replacement of an unknown installed release"
-            } else {
-                "Installed release unknown. To replace it, select a version with --release."
-            }
-            .into(),
-        );
+        return if explicit {
+            Replace("Explicit replacement of an unknown installed release".into())
+        } else {
+            Keep(
+                "Installed release unknown. To replace it, select a version with --release.".into(),
+            )
+        };
     };
     if let Some(baseline) = download::distribution_version(installed) {
         let Some(target) = download::distribution_version(candidate) else {
-            return (
-                explicit,
-                format!("Cannot compare {candidate} with installed {installed}"),
-            );
+            let reason = format!("Cannot compare {candidate} with installed {installed}");
+            return if explicit {
+                Replace(reason)
+            } else {
+                Keep(reason)
+            };
         };
         if target < baseline {
             return if explicit {
-                (
-                    true,
-                    format!("Explicit downgrade from {installed} to {candidate}"),
-                )
+                Replace(format!(
+                    "Explicit downgrade from {installed} to {candidate}"
+                ))
             } else {
-                (
-                    false,
-                    format!("Installed {installed} is newer than {candidate}"),
-                )
+                Keep(format!("Installed {installed} is newer than {candidate}"))
             };
         }
     }
     // Unpublished builds and unfinished updates of the same tag can differ.
-    (true, "Update available".into())
+    Replace("Update available".into())
 }
 
 fn component_plan(
@@ -244,14 +288,14 @@ fn component_plan(
     channel: &str,
     explicit: bool,
 ) -> Result<(Pair, Value)> {
-    let (runtime, runtime_reason) = choose_component(
+    let runtime = choose_component(
         !matches!(component, Component::Instructions),
         manifest.runtime.build_id != current.runtime.build_id,
         Some(&current.runtime.distribution_tag),
         &manifest.runtime.distribution_tag,
         explicit,
     );
-    let (instructions, instructions_reason) = choose_component(
+    let instructions = choose_component(
         !matches!(component, Component::Runtime),
         manifest.instructions.content_id != current.instructions.content_id,
         instructions_from,
@@ -259,29 +303,22 @@ fn component_plan(
         explicit,
     );
     let mut pair = current.clone();
-    if runtime {
+    if runtime.changes() {
         pair.runtime = manifest.runtime.clone();
     }
-    if instructions {
+    if instructions.changes() {
         pair.instructions = manifest.instructions.clone();
     }
     if pair.runtime.text_interface != pair.instructions.text_interface {
         return Err("selected runtime and instructions are incompatible; request a compatible combined update".into());
     }
-    if runtime || instructions {
+    if runtime.changes() || instructions.changes() {
         pair.tag = manifest.tag.clone();
     }
     let plan = json!({
         "channel":channel, "release":manifest.tag,
-        "runtime": {
-            "from":current.runtime.build_id, "to":pair.runtime.build_id,
-            "changes":runtime, "reason":runtime_reason,
-        },
-        "instructions": {
-            "from":current.instructions.version, "to":pair.instructions.version,
-            "changes":instructions, "reason":instructions_reason,
-            "from_content":current.instructions.content_id, "to_content":pair.instructions.content_id,
-        }
+        "runtime":runtime.plan(&current.runtime.build_id, &manifest.runtime.build_id),
+        "instructions":instructions.instruction_plan(&current.instructions, &manifest.instructions),
     });
     Ok((pair, plan))
 }
@@ -333,14 +370,14 @@ pub fn check_bundled(
         None => baseline,
     };
     let manifest = download::discover_compatible(transport, channel, None, os_major)?;
-    let (runtime_changed, runtime_reason) = choose_component(
+    let runtime_choice = choose_component(
         true,
         manifest.runtime.build_id != runtime,
         Some(runtime_release),
         &manifest.runtime.distribution_tag,
         false,
     );
-    let (text_changed, text_reason) = choose_component(
+    let text_choice = choose_component(
         true,
         manifest.instructions.content_id != text.manifest.content_id,
         Some(text_release(&text.manifest, baseline)),
@@ -354,20 +391,12 @@ pub fn check_bundled(
         return Err("installation changed during release discovery; check again".into());
     }
     Ok(json!({
-        "baseline":"bundled", "update_available":runtime_changed || text_changed,
+        "baseline":"bundled", "update_available":runtime_choice.changes() || text_choice.changes(),
         "available":{"distribution":manifest.tag,"runtime_build":manifest.runtime.build_id,"instructions_version":manifest.instructions.version},
         "plan":{
             "release":manifest.tag,"channel":channel,
-            "runtime":{
-                "from":runtime, "to":if runtime_changed { &manifest.runtime.build_id } else { runtime },
-                "changes":runtime_changed,"reason":runtime_reason
-            },
-            "instructions":{
-                "from":text.manifest.version, "to":if text_changed { &manifest.instructions.version } else { &text.manifest.version },
-                "from_content":text.manifest.content_id,
-                "to_content":if text_changed { &manifest.instructions.content_id } else { &text.manifest.content_id },
-                "changes":text_changed, "reason":text_reason
-            },
+            "runtime":runtime_choice.plan(runtime, &manifest.runtime.build_id),
+            "instructions":text_choice.instruction_plan(&text.manifest, &manifest.instructions),
         },
         "client_reconnect_required":false,"skill_reload_required":false
     }))
@@ -593,25 +622,43 @@ mod tests {
     use super::*;
     #[test]
     fn release_order_handles_numeric_versions_and_prereleases() {
-        let newer_release =
-            |candidate, baseline| choose_component(true, true, Some(baseline), candidate, false).0;
+        let newer_release = |candidate, baseline| {
+            choose_component(true, true, Some(baseline), candidate, false).changes()
+        };
         assert!(newer_release("v0.1.10", "v0.1.9"));
         assert!(!newer_release("v0.1.7", "v0.1.8"));
         assert!(!newer_release("v1.0.0-beta.1", "v1.0.0"));
         assert!(newer_release("v1.0.0", "v1.0.0-beta.1"));
         assert!(newer_release("v1.0.0", "v1.0.0"));
-        assert!(!choose_component(true, true, None, "v1.1.1", false).0);
+        assert!(!choose_component(true, true, None, "v1.1.1", false).changes());
     }
+
+    #[test]
+    fn local_candidate_needs_a_manual_release_only_when_selected_and_different() {
+        let candidate = "v0.1.12";
+        let local = Some("local-candidate");
+        let choice = choose_component(true, true, local, candidate, false);
+        assert!(matches!(choice, ComponentChoice::Manual));
+        assert!(choose_component(true, true, local, candidate, true).changes());
+        for (requested, differs) in [(false, true), (true, false)] {
+            for explicit in [false, true] {
+                assert!(matches!(
+                    choose_component(requested, differs, local, candidate, explicit),
+                    ComponentChoice::Keep(_)
+                ));
+            }
+        }
+    }
+
     #[test]
     fn unknown_bundled_release_needs_explicit_selection_when_identifiers_change() {
         let candidate = "v1.1.0";
-        let (offer, reason) = choose_component(true, true, Some("bundled"), candidate, false);
-        assert!(!offer);
-        assert!(reason.contains("--release"));
-        assert!(choose_component(true, true, Some("bundled"), candidate, true).0);
-        assert!(!choose_component(true, false, Some("bundled"), candidate, true).0);
+        let choice = choose_component(true, true, Some("bundled"), candidate, false);
+        assert!(matches!(choice, ComponentChoice::Keep(reason) if reason.contains("--release")));
+        assert!(choose_component(true, true, Some("bundled"), candidate, true).changes());
+        assert!(!choose_component(true, false, Some("bundled"), candidate, true).changes());
         for origin in ["local", "development"] {
-            assert!(choose_component(true, true, Some(origin), candidate, false).0);
+            assert!(choose_component(true, true, Some(origin), candidate, false).changes());
         }
     }
 }

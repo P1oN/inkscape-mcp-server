@@ -488,6 +488,20 @@ mod tests {
     }
 
     #[test]
+    fn local_candidate_skips_manager_lookup_without_contacting_github() {
+        let installed =
+            BTreeMap::from([("InkscapeMCPDistribution".into(), "local-candidate".into())]);
+        let candidate = fixture_manifest();
+        assert!(!eligible(&candidate, &installed));
+        let n = network(vec![candidate]);
+        assert_eq!(
+            discover_newer(&n, "prerelease", 15, &installed).unwrap(),
+            None
+        );
+        assert!(n.calls.borrow().is_empty());
+    }
+
+    #[test]
     fn installed_manager_skips_all_obsolete_manifests() {
         let installed = BTreeMap::from([("InkscapeMCPDistribution".into(), "v1.0.50".into())]);
         let n = network(

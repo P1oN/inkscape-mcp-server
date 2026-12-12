@@ -71,6 +71,14 @@ The default update channel is stable. Explicitly opt into prereleases with
 version. A successful explicit update saves the channel, including a component no-op.
 `--check` is read-only and does not save a channel or recover interrupted transactions.
 
+A differing component installed from a private `local-candidate` build cannot
+be ordered against a release by its build ID. An automatic check keeps it and
+marks its plan row with `manual_update: true` and `changes: false`. Other
+components with comparable versions remain eligible. To deliberately replace
+the local component, review the desired release with `--check --release vX.Y.Z`
+before explicitly selecting that release. Confirming a different component's
+review does not authorize replacement of the local build.
+
 Instruction updates contain server initialization, shared authoring guidance, prompt text
 and the managed skill. Prompt names/arguments, schemas, typed tool implementations,
 workspace guards and approval enforcement remain compiled. Runtime-only updates preserve

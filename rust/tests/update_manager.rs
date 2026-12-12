@@ -582,24 +582,40 @@ fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
     old.tag = "v1.0.0".into();
     old.runtime.distribution_tag = old.tag.clone();
     old.instructions.version = "b".repeat(40);
-    for (ahead, behind, selected, skipped) in [
+    for (ahead, behind, selected, skipped, origin) in [
         (
             Component::Instructions,
             Component::Runtime,
             "runtime",
             "instructions",
+            "v1.2.0-beta.1",
         ),
         (
             Component::Runtime,
             Component::Instructions,
             "instructions",
             "runtime",
+            "v1.2.0-beta.1",
+        ),
+        (
+            Component::Instructions,
+            Component::Runtime,
+            "runtime",
+            "instructions",
+            "local-candidate",
+        ),
+        (
+            Component::Runtime,
+            Component::Instructions,
+            "instructions",
+            "runtime",
+            "local-candidate",
         ),
     ] {
         let mut partial = f.before.clone();
         partial.previous = Some(old.clone());
         partial.current = old.clone();
-        partial.current.tag = "v1.2.0-beta.1".into();
+        partial.current.tag = origin.into();
         match ahead {
             Component::Runtime => {
                 partial.current.runtime.distribution_tag = partial.current.tag.clone();
@@ -638,20 +654,26 @@ fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
         }
         let blocked = check(ahead, None);
         assert_eq!(blocked["update_available"], false);
-        assert!(
-            blocked["plan"][skipped]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("newer")
-        );
         let explicit = check(ahead, Some("v1.1.0"));
         assert_eq!(explicit["update_available"], true);
-        assert!(
-            explicit["plan"][skipped]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("downgrade")
-        );
+        assert!(explicit["plan"][skipped].get("manual_update").is_none());
+        if origin == "local-candidate" {
+            assert_eq!(blocked["plan"][skipped]["manual_update"], true);
+        } else {
+            assert!(blocked["plan"][skipped].get("manual_update").is_none());
+            assert!(
+                blocked["plan"][skipped]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("newer")
+            );
+            assert!(
+                explicit["plan"][skipped]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("downgrade")
+            );
+        }
         assert_eq!(selector(&f.root).unwrap(), partial);
         let apply = |component, checked: &Value| {
             manager::update_reviewed(
@@ -671,6 +693,23 @@ fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
             _ => "runtime.tar.gz",
         };
         let automatic = check(Component::Both, None);
+        let reviewed = manager::update_reviewed(
+            &f.root,
+            &network,
+            Component::Both,
+            true,
+            Some("stable"),
+            Some(&stable.tag),
+            27,
+            automatic["review_id"].as_str(),
+        )
+        .unwrap();
+        assert_eq!(reviewed["plan"], automatic["plan"]);
+        assert_eq!(reviewed["review_id"], automatic["review_id"]);
+        assert!(reviewed["plan"][selected].get("manual_update").is_none());
+        if origin == "local-candidate" {
+            assert_eq!(reviewed["plan"][skipped]["manual_update"], true);
+        }
         assert!(apply(Component::Both, &automatic).ends_with(asset(behind)));
         assert!(apply(ahead, &explicit).ends_with(asset(ahead)));
         assert!(apply(ahead, &automatic).contains("reviewed update changed"));
@@ -869,6 +908,15 @@ fn startup_checks_prepared_but_uninstalled_components_and_never_mutates() {
         manager::check_bundled(&f.root, &fake_for(&changed), &bundle, "prerelease", 27).unwrap();
     assert_eq!(result["update_available"], true);
     assert_eq!(result["baseline"], "bundled");
+    write_json(
+        &bundle.join("offline-components.json"),
+        &json!({"runtime_build":f.before.current.runtime.build_id,"distribution":"local-candidate"}),
+    ).unwrap();
+    let local =
+        manager::check_bundled(&f.root, &fake_for(&changed), &bundle, "prerelease", 27).unwrap();
+    assert_eq!(local["update_available"], false);
+    assert_eq!(local["plan"]["runtime"]["manual_update"], true);
+    assert!(local["plan"]["instructions"].get("manual_update").is_none());
     // The offline distribution can reuse an earlier runtime, with a separate
     // SemVer label for its instruction bundle.
     write_json(
