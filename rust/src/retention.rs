@@ -147,7 +147,7 @@ fn record_valid(record: &Value, live: bool) -> bool {
             .is_none_or(|v| v.is_null() || v.is_string())
 }
 fn read_record(ws: &Workspace, root: usize, path: &Path) -> Option<Value> {
-    ws.read(root, path, ws.max_output.min(4 * 1024 * 1024))
+    ws.read(root, path, transaction::RECORD_BYTES)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
 }

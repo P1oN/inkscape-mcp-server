@@ -190,8 +190,13 @@ are never touched:
 - **Undo / restore.** `create_snapshot` checkpoints on demand; `list_snapshots` browses the history;
   `restore_snapshot(doc_id, snapshot_id)` rolls the working copy back to any indexed snapshot.
   `reload_document(doc_id)` re-reads the working copy from disk (e.g. after an external/live edit).
-- **Retention.** Snapshot/artifact/live-frame growth is bounded by an **explicit** sweep (boot-time +
-  the `prune_snapshots` tool) — never an implicit side effect of a mutating tool.
+- **Retention.** Snapshot, verified preview and live-frame retention uses an **explicit** sweep (boot-time +
+  the `prune_snapshots` tool). Automatic operation previews expire with their records
+  when their recorded hashes match and no retained record refers to them. Older
+  previews without hashes, user exports and untracked files are preserved. Large
+  cleanups may need another pass after the 256 MiB preview verification budget.
+  In long sessions, prune before the snapshot index reaches 10,000 entries or its
+  configured byte limit. Edits do not run implicit cleanup.
 
 Practical loop: snapshot (or rely on the automatic pre-mutation snapshot) → edit → `render_preview`
 to inspect → if wrong, `restore_snapshot` back and try again.

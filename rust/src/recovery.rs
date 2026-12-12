@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+// Recovery metadata has its own bounds, even with a tiny export budget.
+const JOURNAL_BYTES: usize = 4096;
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
@@ -38,11 +41,7 @@ impl Journal {
             return Err("working SVG changed or is unavailable; inspect before retrying".into());
         }
         let persisted = workspace
-            .read(
-                entry.root,
-                &path(entry, &self.operation_id)?,
-                workspace.max_output.min(4096),
-            )
+            .read(entry.root, &path(entry, &self.operation_id)?, JOURNAL_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
         if persisted.as_ref() != Some(self) {
@@ -113,12 +112,14 @@ pub fn prepare(
         before_sha256,
         after_sha256: hash(after),
     };
-    registry.workspace.write_new(
-        entry.root,
-        &path(entry, operation)?,
-        &serde_json::to_vec_pretty(&journal)
-            .map_err(|_| "recovery journal serialization failed")?,
-    )?;
+    let encoded =
+        serde_json::to_vec_pretty(&journal).map_err(|_| "recovery journal serialization failed")?;
+    if encoded.len() > JOURNAL_BYTES {
+        return Err("recovery journal exceeds limit".into());
+    }
+    registry
+        .workspace
+        .write_new(entry.root, &path(entry, operation)?, &encoded)?;
     Ok(journal)
 }
 pub fn finish(registry: &Registry, lock: &DocumentLock<'_>, operation: &str) -> Result<(), String> {
@@ -134,11 +135,9 @@ fn recover_one(
     operation: &str,
 ) -> Result<(), String> {
     let entry = lock.entry;
-    let bytes = registry.workspace.read(
-        entry.root,
-        &path(entry, operation)?,
-        registry.workspace.max_output.min(4096),
-    )?;
+    let bytes = registry
+        .workspace
+        .read(entry.root, &path(entry, operation)?, JOURNAL_BYTES)?;
     let journal: Journal =
         serde_json::from_slice(&bytes).map_err(|_| "invalid recovery journal")?;
     let valid_hash = |value: &str| {
@@ -160,11 +159,9 @@ fn recover_one(
         .directory()
         .join("operations")
         .join(format!("{operation}.json"));
-    let bytes = registry.workspace.read(
-        entry.root,
-        &record_path,
-        registry.workspace.max_output.min(4 * 1024 * 1024),
-    )?;
+    let bytes = registry
+        .workspace
+        .read(entry.root, &record_path, transaction::RECORD_BYTES)?;
     let mut record: Value =
         serde_json::from_slice(&bytes).map_err(|_| "invalid recovery record")?;
     if record["operation_id"] != operation

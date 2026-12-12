@@ -42,15 +42,20 @@ fn record_path(entry: &Entry, operation: &str) -> std::path::PathBuf {
         .join(format!("{operation}.json"))
 }
 
+pub(crate) const RECORD_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn persist(registry: &Registry, entry: &Entry, record: &Value) -> Result<(), String> {
     let operation = record["operation_id"]
         .as_str()
         .ok_or("invalid operation record")?;
-    registry.workspace.atomic_write(
-        entry.root,
-        &record_path(entry, operation),
-        &serde_json::to_vec_pretty(record).map_err(|_| "operation record serialization failed")?,
-    )
+    let bytes =
+        serde_json::to_vec_pretty(record).map_err(|_| "operation record serialization failed")?;
+    if bytes.len() > RECORD_BYTES {
+        return Err("operation record exceeds recovery limit".into());
+    }
+    registry
+        .workspace
+        .atomic_write(entry.root, &record_path(entry, operation), &bytes)
 }
 
 pub fn record(id: &str, tool: &str, risk: &str, params: Value, approved: bool) -> Value {
@@ -365,7 +370,19 @@ where
         }
     })?;
     let plan = match prepared {
-        Some(plan) => plan,
+        Some(plan) => {
+            // The renderer ran outside our process. Never resurrect a snapshot
+            // pruned by an older server that does not honor the document lock.
+            let path = entry.directory().join("snapshots/index.json");
+            if registry
+                .workspace
+                .read_optional(entry.root, &path, registry.workspace.max_output)?
+                != plan.old_index
+            {
+                return Err("snapshot index changed during staging; retry the edit".into());
+            }
+            plan
+        }
         None => {
             let plan = prepare()?;
             persist(registry, entry, &record)?;
@@ -825,6 +842,46 @@ mod tests {
         assert_eq!(count(), prior);
         assert_eq!(std::fs::read(path).unwrap(), full);
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn tiny_output_cap_does_not_hide_the_recovery_journal() {
+        let (_dir, mut registry, id, _) = fixture();
+        registry.workspace.max_output = 256;
+        let change = style::apply(
+            &registry,
+            "set_fill",
+            &json!({"doc_id":id,"object_ids":["r"],"color":"red"}),
+        )
+        .unwrap();
+        assert_eq!(change["changed"], true);
+        let entry = &registry.entries[&id];
+        let lock = entry.lock(&registry.workspace).unwrap();
+        assert_eq!(
+            crate::recovery::recover_document(&registry, &lock).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn renderer_cannot_publish_an_index_changed_during_dispatch() {
+        let (_dir, registry, id, _) = fixture();
+        let entry = &registry.entries[&id];
+        let index = entry.directory().join("snapshots/index.json");
+        let replacement = br#"{"snapshots":[]}"#;
+        let result = apply(&registry, &id, "test", json!({}), "low", None, |doc| {
+            registry.workspace.atomic_write(0, &index, replacement)?;
+            doc.get_root_element()
+                .unwrap()
+                .set_attribute("id", "changed")
+                .unwrap();
+            Ok("test".into())
+        });
+        assert!(result.unwrap_err().contains("index changed"));
+        assert_eq!(
+            registry.workspace.read(0, &index, 1024).unwrap(),
+            replacement
+        );
     }
 
     #[test]
