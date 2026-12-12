@@ -1,14 +1,24 @@
 //! Operation-linked previews generated in a private staging directory, then securely adopted.
 
 use crate::{document::DocumentLock, process, workspace::Workspace, xml};
+use sha2::{Digest, Sha256};
 use std::path::Path;
+
+pub(crate) struct PublishedPreview {
+    pub path: String,
+    pub sha256: String,
+}
+
+pub(crate) fn operation_path(operation: &str, phase: &str) -> String {
+    format!("artifacts/preview/op-{operation}-{phase}.png")
+}
 
 pub fn operation_preview(
     workspace: &Workspace,
     lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
-) -> Option<String> {
+) -> Option<PublishedPreview> {
     match operation_preview_inner(workspace, lock, operation, phase) {
         Ok(path) => Some(path),
         Err(error) => {
@@ -26,7 +36,7 @@ fn operation_preview_inner(
     lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
-) -> Result<String, String> {
+) -> Result<PublishedPreview, String> {
     let entry = lock.entry;
     let binary = process::inkscape_binary().ok_or("Inkscape is unavailable")?;
     let bytes = workspace.read(entry.root, &entry.working(), workspace.max_input)?;
@@ -102,12 +112,15 @@ fn publish(
     operation: &str,
     phase: &str,
     png: &[u8],
-) -> Result<String, String> {
+) -> Result<PublishedPreview, String> {
     let entry = lock.entry;
-    let relative = format!("artifacts/preview/op-{operation}-{phase}.png");
+    let relative = operation_path(operation, phase);
     lock.verify(workspace)?;
     workspace.write_new(entry.root, &entry.directory().join(&relative), png)?;
-    Ok(relative)
+    Ok(PublishedPreview {
+        path: relative,
+        sha256: format!("{:x}", Sha256::digest(png)),
+    })
 }
 
 fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {

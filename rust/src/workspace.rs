@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
-    fs::File,
+    fs::{File, Metadata},
     io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
-        unix::ffi::OsStrExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -49,26 +49,30 @@ fn limit(name: &str, default: usize) -> usize {
 impl Workspace {
     pub fn hash_file(&self, index: usize, relative: &Path) -> Result<(u64, String), String> {
         let (parent, name) = self.parent(index, relative, false)?;
-        let mut handle = open_at(
+        let handle = open_at(
             &parent,
             &name,
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0,
         )?;
+        Self::hash_regular(&handle, self.max_input as u64)
+    }
+
+    fn hash_regular(mut handle: &File, limit: u64) -> Result<(u64, String), String> {
         let before = handle
             .metadata()
             .map_err(|_| "artifact could not be stat'd")?;
         if !before.is_file() {
             return Err("path rejected: not a regular file".into());
         }
-        if before.len() > self.max_input as u64 {
+        if before.len() > limit {
             return Err("artifact exceeds the configured size limit".into());
         }
         let mut digest = Sha256::new();
-        let mut chunk = vec![0u8; 1024 * 1024];
+        let mut chunk = vec![0u8; before.len().clamp(4096, 1024 * 1024) as usize];
         let mut count = 0u64;
         loop {
-            let bound = (self.max_input as u64)
+            let bound = limit
                 .saturating_sub(count)
                 .saturating_add(1)
                 .min(chunk.len() as u64) as usize;
@@ -79,7 +83,7 @@ impl Workspace {
                 break;
             }
             count += read as u64;
-            if count > self.max_input as u64 {
+            if count > limit {
                 return Err("artifact exceeds the configured size limit".into());
             }
             digest.update(&chunk[..read]);
@@ -354,6 +358,42 @@ impl Workspace {
         remove: bool,
     ) -> Result<Option<(u64, f64)>, String> {
         let (parent, name) = self.parent(index, relative, false)?;
+        Self::regular_at(&parent, &name, remove, None)
+    }
+
+    /// Caller holds the document lock and reserved the observed length in the
+    /// sweep budget. Keep one pinned parent through verification and removal.
+    pub(crate) fn remove_verified(
+        &self,
+        index: usize,
+        relative: &Path,
+        length: u64,
+        digest: &str,
+    ) -> Result<Option<(u64, f64)>, String> {
+        let (parent, name) = self.parent(index, relative, false)?;
+        let handle = open_at(
+            &parent,
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        )?;
+        let expected = handle.metadata().map_err(|_| "artifact unavailable")?;
+        if expected.nlink() != 1
+            || expected.len() != length
+            || length > self.max_output as u64
+            || Self::hash_regular(&handle, length)?.1 != digest
+        {
+            return Ok(None);
+        }
+        Self::regular_at(&parent, &name, true, Some(&expected))
+    }
+
+    fn regular_at(
+        parent: &File,
+        name: &CString,
+        remove: bool,
+        expected: Option<&Metadata>,
+    ) -> Result<Option<(u64, f64)>, String> {
         let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: pinned directory and single validated basename; no symlink following.
         if unsafe {
@@ -373,6 +413,18 @@ impl Workspace {
         let info = unsafe { info.assume_init() };
         if info.st_mode & libc::S_IFMT != libc::S_IFREG || info.st_size < 0 {
             return Err("managed file is not a regular file".into());
+        }
+        // Refuse a name swapped while hashing. POSIX does not make this final
+        // check and unlinkat atomic against an uncooperative external writer.
+        if let Some(file) = expected
+            && (info.st_nlink != 1
+                || info.st_dev as u64 != file.dev()
+                || info.st_ino != file.ino()
+                || info.st_size as u64 != file.len()
+                || info.st_mtime != file.mtime()
+                || info.st_mtime_nsec != file.mtime_nsec())
+        {
+            return Ok(None);
         }
         let mtime = info.st_mtime as f64 + info.st_mtime_nsec as f64 / 1e9;
         if remove && unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
@@ -562,7 +614,6 @@ impl Workspace {
         if result.is_err() {
             // Remove a failed exclusive creation only if the name still refers
             // to the newly opened inode. Never follow or remove a replaced link.
-            use std::os::unix::fs::MetadataExt;
             if let Ok(owned) = handle.metadata() {
                 let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
                 // SAFETY: live descriptor/name; stat read only on successful initialization.

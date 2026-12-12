@@ -94,12 +94,23 @@ pub fn prepare(
     if bytes != before {
         return Err("recovery snapshot does not match working bytes".into());
     }
+    // The staged snapshot uses the original input buffer. A non-cooperating
+    // editor may have changed the working file during rendering.
+    let before_sha256 = hash(before);
+    lock.verify(&registry.workspace)?;
+    if !registry
+        .workspace
+        .hash_file(entry.root, &entry.working())
+        .is_ok_and(|(_, digest)| digest == before_sha256)
+    {
+        return Err("working SVG changed during staging; inspect before retrying".into());
+    }
     let journal = Journal {
         version: 1,
         doc_id: entry.id.clone(),
         operation_id: operation.to_owned(),
         snapshot_id: snapshot.to_owned(),
-        before_sha256: hash(before),
+        before_sha256,
         after_sha256: hash(after),
     };
     registry.workspace.write_new(

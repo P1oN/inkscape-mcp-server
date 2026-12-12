@@ -81,22 +81,49 @@ pub fn policy(risk: &str, approval: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn list_snapshots(registry: &Registry, entry: &Entry) -> Result<Vec<Value>, String> {
-    let path = entry.directory().join("snapshots/index.json");
-    match registry
-        .workspace
-        .read_optional(entry.root, &path, registry.workspace.max_output)?
-    {
-        None => Ok(Vec::new()),
-        Some(bytes) => {
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| "snapshot index could not be parsed")?;
-            value["snapshots"]
-                .as_array()
-                .cloned()
-                .ok_or("snapshot index could not be parsed".into())
-        }
+pub(crate) const SNAPSHOT_INDEX_LIMIT: usize = 10_000;
+
+pub(crate) fn encode_snapshots(snapshots: &[Value], limit: usize) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct Index<'a> {
+        snapshots: &'a [Value],
     }
+    let encoded = serde_json::to_vec(&Index { snapshots })
+        .map_err(|_| "snapshot index serialization failed")?;
+    if encoded.len() > limit {
+        return Err("snapshot index exceeds output limit; prune snapshots first".into());
+    }
+    Ok(encoded)
+}
+
+fn read_snapshot_index(
+    registry: &Registry,
+    entry: &Entry,
+) -> Result<(Vec<Value>, Option<Vec<u8>>), String> {
+    let path = entry.directory().join("snapshots/index.json");
+    let bytes =
+        registry
+            .workspace
+            .read_optional(entry.root, &path, registry.workspace.max_output)?;
+    let index = match &bytes {
+        Some(data) => {
+            // Struct deserialization also accepts positional arrays. Preserve
+            // the on-disk requirement for a named snapshots field.
+            let mut value: Value =
+                serde_json::from_slice(data).map_err(|_| "snapshot index could not be parsed")?;
+            let snapshots = value
+                .get_mut("snapshots")
+                .and_then(Value::as_array_mut)
+                .ok_or("snapshot index could not be parsed")?;
+            std::mem::take(snapshots)
+        }
+        None => Vec::new(),
+    };
+    Ok((index, bytes))
+}
+
+pub fn list_snapshots(registry: &Registry, entry: &Entry) -> Result<Vec<Value>, String> {
+    Ok(read_snapshot_index(registry, entry)?.0)
 }
 
 pub fn snapshot(
@@ -118,28 +145,47 @@ pub(crate) fn snapshot_locked(
 ) -> Result<Value, String> {
     let entry = lock.entry;
     lock.verify(&registry.workspace)?;
+    let bytes =
+        registry
+            .workspace
+            .read(entry.root, &entry.working(), registry.workspace.max_input)?;
+    let plan = prepare_snapshot(registry, entry, label, operation, bytes.len())?;
+    publish_snapshot(registry, lock, plan, &bytes)
+}
+
+struct SnapshotPlan {
+    info: Value,
+    path: std::path::PathBuf,
+    old_index: Option<Vec<u8>>,
+    encoded: Vec<u8>,
+}
+
+fn prepare_snapshot(
+    registry: &Registry,
+    entry: &Entry,
+    label: Option<&str>,
+    operation: Option<&str>,
+    size: usize,
+) -> Result<SnapshotPlan, String> {
     if operation.is_some_and(|id| !valid_id(id, "op_")) {
         return Err("invalid operation id".into());
     }
     if label.is_some_and(|label| label.chars().count() > 256) {
         return Err("snapshot label too long".into());
     }
-    let bytes =
-        registry
-            .workspace
-            .read(entry.root, &entry.working(), registry.workspace.max_input)?;
-    let mut snapshots = list_snapshots(registry, entry)?;
-    let index = entry.directory().join("snapshots/index.json");
-    let old_index =
-        registry
-            .workspace
-            .read_optional(entry.root, &index, registry.workspace.max_output)?;
-    let sequence = snapshots
+    // Parse the same bytes that rollback would restore. Never publish an
+    // index that a subsequent read or explicit retention pass cannot consume.
+    let (mut next, old_index) = read_snapshot_index(registry, entry)?;
+    if next.len() >= SNAPSHOT_INDEX_LIMIT {
+        return Err("snapshot entry limit reached; prune snapshots first".into());
+    }
+    let sequence = next
         .iter()
         .filter_map(|snapshot| snapshot["seq"].as_u64())
         .max()
         .unwrap_or(0)
         .checked_add(1)
+        .filter(|n| *n <= i64::MAX as u64)
         .ok_or("snapshot sequence exceeds limit")?;
     let id = token("snap_");
     let filename = format!(
@@ -148,15 +194,38 @@ pub(crate) fn snapshot_locked(
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     );
     let info = json!({"snapshot_id":id,"seq":sequence,"file":filename,"created_at":now(),
-        "label":label,"operation_id":operation,"size_bytes":bytes.len()});
+        "label":label,"operation_id":operation,"size_bytes":size});
     let path = entry.directory().join("snapshots").join(&filename);
-    registry.workspace.write_new(entry.root, &path, &bytes)?;
-    snapshots.push(info.clone());
-    if let Err(error) = registry.workspace.atomic_write(
-        entry.root,
-        &index,
-        &serde_json::to_vec_pretty(&json!({"snapshots":snapshots})).unwrap(),
-    ) {
+    next.push(info.clone());
+    let encoded = encode_snapshots(&next, registry.workspace.max_output)?;
+    Ok(SnapshotPlan {
+        info,
+        path,
+        old_index,
+        encoded,
+    })
+}
+
+fn publish_snapshot(
+    registry: &Registry,
+    lock: &DocumentLock<'_>,
+    plan: SnapshotPlan,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let entry = lock.entry;
+    lock.verify(&registry.workspace)?;
+    let SnapshotPlan {
+        info,
+        path,
+        old_index,
+        encoded,
+    } = plan;
+    let index = entry.directory().join("snapshots/index.json");
+    registry.workspace.write_new(entry.root, &path, bytes)?;
+    if let Err(error) = registry
+        .workspace
+        .atomic_write(entry.root, &index, &encoded)
+    {
         // An fsync error can follow a successful rename. Restore the index before
         // deleting its new SVG; otherwise it might retain a dangling snapshot link.
         let rollback = match old_index {
@@ -233,23 +302,27 @@ where
     let lock = entry.lock(&registry.workspace)?;
     crate::recovery::recover_document(registry, &lock)?;
     let mut record = record(id, tool, risk, params, true);
-    if PRE_AUDIT {
-        persist(registry, entry, &record)?;
-    } else {
-        // Keep descriptor/symlink checks before staging without creating a file.
-        registry
-            .workspace
-            .directory_file(entry.root, &entry.directory().join("operations"))?;
-    }
     let operation = record["operation_id"].as_str().unwrap().to_owned();
+    let label = format!("pre-{tool}");
     let bytes = registry
         .workspace
         .read(entry.root, &entry.working(), registry.workspace.max_input)
         .inspect_err(|_| {
-            if !PRE_AUDIT {
-                let _ = persist(registry, entry, &record);
-            }
+            let _ = persist(registry, entry, &record);
         })?;
+    // Commands that can dispatch a renderer need durable intent before dispatch.
+    // For pure DOM changes, keep the no-op path independent of snapshot capacity.
+    let prepare = || prepare_snapshot(registry, entry, Some(&label), Some(&operation), bytes.len());
+    let prepared = if PRE_AUDIT {
+        let plan = prepare()?;
+        persist(registry, entry, &record)?;
+        Some(plan)
+    } else {
+        registry
+            .workspace
+            .directory_file(entry.root, &entry.directory().join("operations"))?;
+        None
+    };
     let mut document = xml::parse(&bytes, registry.workspace.max_input).inspect_err(|_| {
         if !PRE_AUDIT {
             let _ = persist(registry, entry, &record);
@@ -291,18 +364,17 @@ where
             let _ = persist(registry, entry, &record);
         }
     })?;
-    if !PRE_AUDIT {
-        // Durable intent still precedes snapshots, previews and working-copy publication.
-        persist(registry, entry, &record)?;
-    }
+    let plan = match prepared {
+        Some(plan) => plan,
+        None => {
+            let plan = prepare()?;
+            persist(registry, entry, &record)?;
+            plan
+        }
+    };
+    let pre = publish_snapshot(registry, &lock, plan, &bytes)?;
     let preview_before =
         preview::operation_preview(&registry.workspace, &lock, &operation, "before");
-    let pre = snapshot_locked(
-        registry,
-        &lock,
-        Some(&format!("pre-{tool}")),
-        Some(&operation),
-    )?;
     // Publish the recovery link and journal before replacing the head. A crash
     // can then be distinguished from a completed edit without guessing.
     record["snapshot_id"] = pre["snapshot_id"].clone();
@@ -337,12 +409,15 @@ where
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["status"] = json!("applied");
     record["updated_at"] = json!(now());
-    if let Some(path) = &preview_before {
-        record["previews"]["before"] = json!(path);
-    }
-    if let Some(path) = &preview_after {
-        record["previews"]["after"] = json!(path);
-    }
+    // Only the private Operation Record stores retention digests. MCP still
+    // returns the published relative paths (or null if rendering failed).
+    let mut attach = |phase: &str, published: preview::PublishedPreview| {
+        record["previews"][phase] = json!(published.path);
+        record["preview_sha256"][phase] = json!(published.sha256);
+        published.path
+    };
+    let preview_before = preview_before.map(|png| attach("before", png));
+    let preview_after = preview_after.map(|png| attach("after", png));
     if persist(registry, entry, &record).is_err() {
         journal.verify_publication(registry, &lock)?;
         let rollback = registry
@@ -409,14 +484,16 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
         json!({"snapshot_id":snapshot_id}),
         true,
     );
-    persist(registry, entry, &record)?;
     let operation = record["operation_id"].as_str().unwrap().to_owned();
-    let pre = snapshot_locked(
+    let plan = prepare_snapshot(
         registry,
-        &lock,
+        entry,
         Some(&format!("pre-restore before {snapshot_id}")),
         Some(&operation),
+        before.len(),
     )?;
+    persist(registry, entry, &record)?;
+    let pre = publish_snapshot(registry, &lock, plan, &before)?;
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["updated_at"] = json!(now());
     persist(registry, entry, &record)?;
@@ -466,7 +543,7 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
     )
 }
 
-fn valid_id(id: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|hex| {
         hex.len() == 8
             && hex
@@ -708,6 +785,68 @@ mod tests {
             .unwrap()
             .to_string();
         (directory, registry, id, original)
+    }
+
+    #[test]
+    fn snapshot_cannot_outgrow_its_own_reader_or_retention_limit() {
+        let (_dir, mut registry, id, _) = fixture();
+        let entry = &registry.entries[&id];
+        let first = snapshot(&registry, entry, None, None).unwrap();
+        let dir = registry.workspace.roots[0]
+            .join(entry.directory())
+            .join("snapshots");
+        let path = dir.join("index.json");
+        let original = std::fs::read(&path).unwrap();
+        registry.workspace.max_output = original.len();
+        assert!(snapshot(&registry, entry, Some("second"), None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(list_snapshots(&registry, entry).unwrap(), vec![first]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::write(&path, b"[[]]").unwrap();
+        assert!(snapshot(&registry, entry, None, None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[[]]");
+
+        let full = serde_json::to_vec(&json!({"snapshots":vec![json!({"seq":1});10_000]})).unwrap();
+        registry.workspace.max_output = 10 * 1024 * 1024;
+        std::fs::write(&path, &full).unwrap();
+        assert!(snapshot(&registry, entry, None, None).is_err());
+        let operations = dir.parent().unwrap().join("operations");
+        let count = || std::fs::read_dir(&operations).unwrap().count();
+        let prior = count();
+        assert!(
+            style::apply(
+                &registry,
+                "set_fill",
+                &json!({"doc_id":id,"object_ids":["r"],"color":"red"})
+            )
+            .is_err()
+        );
+        assert_eq!(count(), prior);
+        assert_eq!(std::fs::read(path).unwrap(), full);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn external_change_during_staging_is_preserved() {
+        let (_dir, registry, id, _) = fixture();
+        let entry = &registry.entries[&id];
+        let changed = b"<svg id='external'/>";
+        let result = apply(&registry, &id, "test", json!({}), "low", None, |doc| {
+            registry
+                .workspace
+                .atomic_write(0, &entry.working(), changed)?;
+            doc.get_root_element()
+                .unwrap()
+                .set_attribute("id", "new")
+                .unwrap();
+            Ok("test".into())
+        });
+        assert!(result.unwrap_err().contains("working SVG changed"));
+        assert_eq!(
+            registry.workspace.read(0, &entry.working(), 4096).unwrap(),
+            changed
+        );
     }
 
     #[test]
