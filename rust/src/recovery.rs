@@ -1,7 +1,7 @@
 //! Private write-ahead recovery for a working SVG plus its Operation Record.
 //! Only typed, hash-bound managed paths are admitted; unrelated heads are preserved.
 use crate::{
-    document::{Entry, Registry},
+    document::{DocumentLock, Entry, Registry},
     transaction,
 };
 use serde::{Deserialize, Serialize};
@@ -9,15 +9,49 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Journal {
+pub(crate) struct Journal {
     version: u8,
     doc_id: String,
     operation_id: String,
     snapshot_id: String,
     before_sha256: String,
     after_sha256: String,
+}
+
+impl Journal {
+    /// An older server can still recover an edit while its preview is running.
+    /// Refuse to claim or roll back a publication whose bytes or journal changed.
+    pub(crate) fn verify_publication(
+        &self,
+        registry: &Registry,
+        lock: &DocumentLock<'_>,
+    ) -> Result<(), String> {
+        let workspace = &registry.workspace;
+        let entry = lock.entry;
+        lock.verify(workspace)?;
+        if !workspace
+            .hash_file(entry.root, &entry.working())
+            .is_ok_and(|(_, digest)| digest == self.after_sha256)
+        {
+            return Err("working SVG changed or is unavailable; inspect before retrying".into());
+        }
+        let persisted = workspace
+            .read(
+                entry.root,
+                &path(entry, &self.operation_id)?,
+                workspace.max_output.min(4096),
+            )
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
+        if persisted.as_ref() != Some(self) {
+            return Err(
+                "recovery journal changed or is unavailable; inspect before retrying".into(),
+            );
+        }
+        lock.verify(workspace)
+    }
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -41,11 +75,12 @@ fn path(entry: &Entry, operation: &str) -> Result<PathBuf, String> {
 }
 pub fn prepare(
     registry: &Registry,
-    entry: &Entry,
+    lock: &DocumentLock<'_>,
     record: &Value,
     before: &[u8],
     after: &[u8],
-) -> Result<(), String> {
+) -> Result<Journal, String> {
+    let entry = lock.entry;
     let operation = record["operation_id"]
         .as_str()
         .ok_or("invalid recovery record")?;
@@ -72,15 +107,22 @@ pub fn prepare(
         &path(entry, operation)?,
         &serde_json::to_vec_pretty(&journal)
             .map_err(|_| "recovery journal serialization failed")?,
-    )
+    )?;
+    Ok(journal)
 }
-pub fn finish(registry: &Registry, entry: &Entry, operation: &str) -> Result<(), String> {
+pub fn finish(registry: &Registry, lock: &DocumentLock<'_>, operation: &str) -> Result<(), String> {
+    let entry = lock.entry;
     registry
         .workspace
         .regular_info(entry.root, &path(entry, operation)?, true)
         .map(|_| ())
 }
-fn recover_one(registry: &Registry, entry: &Entry, operation: &str) -> Result<(), String> {
+fn recover_one(
+    registry: &Registry,
+    lock: &DocumentLock<'_>,
+    operation: &str,
+) -> Result<(), String> {
+    let entry = lock.entry;
     let bytes = registry.workspace.read(
         entry.root,
         &path(entry, operation)?,
@@ -128,7 +170,7 @@ fn recover_one(registry: &Registry, entry: &Entry, operation: &str) -> Result<()
     // A durable applied record commits the edit. Later legitimate edits may have
     // changed the head; never roll them back because cleanup of this journal failed.
     if record["status"] == "applied" {
-        return finish(registry, entry, operation);
+        return finish(registry, lock, operation);
     }
     if record["status"] != "proposed" && record["status"] != "discarded" {
         return Err("recovery audit status is ambiguous".into());
@@ -155,11 +197,12 @@ fn recover_one(registry: &Registry, entry: &Entry, operation: &str) -> Result<()
     record["status"] = json!("discarded");
     record["updated_at"] = json!(transaction::now());
     transaction::persist(registry, entry, &record)?;
-    finish(registry, entry, operation)
+    finish(registry, lock, operation)
 }
 /// Fail closed for an ambiguous/unsafe journal: callers must skip retention for
 /// this document so recovery bytes and explaining records cannot be pruned.
-pub fn recover_document(registry: &Registry, entry: &Entry) -> Result<usize, String> {
+pub fn recover_document(registry: &Registry, lock: &DocumentLock<'_>) -> Result<usize, String> {
+    let entry = lock.entry;
     let directory = entry.directory().join("recovery");
     match registry.workspace.file_kind(entry.root, &directory)? {
         None => return Ok(0),
@@ -192,7 +235,7 @@ pub fn recover_document(registry: &Registry, entry: &Entry) -> Result<usize, Str
         let operation = name
             .strip_suffix(".json")
             .ok_or("invalid recovery filename")?;
-        recover_one(registry, entry, operation)?;
+        recover_one(registry, lock, operation)?;
         recovered += 1;
     }
     Ok(recovered)
@@ -236,6 +279,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let entry = &registry.entries[&id];
+        let lock = entry.lock(&registry.workspace).unwrap();
         let mut record = transaction::record(
             &id,
             "set_fill",
@@ -246,10 +290,11 @@ mod tests {
         let operation = record["operation_id"].as_str().unwrap().to_owned();
         transaction::persist(&registry, entry, &record).unwrap();
         let snapshot =
-            transaction::snapshot(&registry, entry, Some("pre-crash"), Some(&operation)).unwrap();
+            transaction::snapshot_locked(&registry, &lock, Some("pre-crash"), Some(&operation))
+                .unwrap();
         record["snapshot_id"] = snapshot["snapshot_id"].clone();
         transaction::persist(&registry, entry, &record).unwrap();
-        prepare(&registry, entry, &record, BEFORE, AFTER).unwrap();
+        prepare(&registry, &lock, &record, BEFORE, AFTER).unwrap();
         if stage != "prepared" {
             registry
                 .workspace

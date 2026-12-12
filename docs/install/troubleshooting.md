@@ -7,6 +7,12 @@ The launcher's errors go to stderr; MCP STDIO stdout is reserved for protocol me
 Use the configured Rust executable's `--doctor` for read-only dependency diagnostics.
 Doctor does not launch GUI or repair the user's system.
 
+For a headless working copy, `document is busy` means another operation holds its
+directory lock. Allow that operation to finish and retry the refused request.
+Startup cleanup skips busy documents. The filesystem must support advisory directory
+locks. After upgrading, reconnect all MCP clients that share the workspace so every
+server uses the lock. Keep the managed document directories in place while editing.
+
 If live reconnect succeeds but editing is unavailable, explicitly select the intended
 window/document. Reconnect clears edit readiness. An uncertain operation result requires
 inspection before any retry. Preserve trace, Operation Records, document IDs and artwork

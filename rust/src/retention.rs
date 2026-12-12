@@ -1,6 +1,6 @@
 //! Explicit bounded retention; never part of a mutating tool's implicit flow.
 use crate::{
-    document::{Entry, Registry},
+    document::{DocumentLock, Entry, Registry},
     transaction,
     workspace::Workspace,
 };
@@ -151,7 +151,8 @@ fn read_record(ws: &Workspace, root: usize, path: &Path) -> Option<Value> {
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
 }
-fn snapshots(registry: &Registry, entry: &Entry, now: f64) -> Result<Value, String> {
+fn snapshots(registry: &Registry, lock: &DocumentLock<'_>, now: f64) -> Result<Value, String> {
+    let entry = lock.entry;
     let entries = transaction::list_snapshots(registry, entry)?;
     if entries.len() > 10000 {
         return Err("snapshot entry limit exceeded".into());
@@ -309,9 +310,11 @@ fn live(ws: &Workspace, root: usize, now: f64) -> Result<Value, String> {
 pub fn apply(registry: &Registry, args: &Value) -> Result<Value, String> {
     let id = args["doc_id"].as_str().ok_or("doc_id must be a string")?;
     let entry = registry.entries.get(id).ok_or("document id not found")?;
-    crate::recovery::recover_document(registry, entry)?;
+    let lock = entry.lock(&registry.workspace)?;
+    crate::recovery::recover_document(registry, &lock)?;
     let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
-    let mut result = snapshots(registry, entry, now)?;
+    let mut result = snapshots(registry, &lock, now)?;
+    drop(lock);
     result["live_frames"] = live(&registry.workspace, entry.root, now)?;
     Ok(result)
 }
@@ -366,11 +369,32 @@ fn sweep_at(registry: &Registry, now: f64) -> Value {
                 source: String::new(),
                 opened_at: String::new(),
             };
-            if crate::recovery::recover_document(registry, &entry).is_err() {
+            // A new document may still be registering its first snapshot. Do not
+            // contend with its creator when there is no maintenance work yet.
+            let index = entry.directory().join("snapshots/index.json");
+            if !matches!(
+                registry.workspace.file_kind(root, &index),
+                Ok(Some(libc::S_IFREG))
+            ) && matches!(
+                registry
+                    .workspace
+                    .file_kind(root, &entry.directory().join("recovery")),
+                Ok(None)
+            ) {
+                continue;
+            }
+            let lock = match entry.try_lock(&registry.workspace) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => continue, // A live edit owns its journal and snapshots.
+                Err(_) => {
+                    failures += 1;
+                    continue;
+                }
+            };
+            if crate::recovery::recover_document(registry, &lock).is_err() {
                 failures += 1;
                 continue;
             }
-            let index = entry.directory().join("snapshots/index.json");
             // Skip missing and nonregular indexes; descriptor descent refuses
             // linked/swapped ancestors before any snapshot or record mutation.
             if !matches!(
@@ -379,7 +403,7 @@ fn sweep_at(registry: &Registry, now: f64) -> Value {
             ) {
                 continue;
             }
-            match snapshots(registry, &entry, now) {
+            match snapshots(registry, &lock, now) {
                 Ok(result) => documents.push(result),
                 Err(_) => failures += 1,
             }

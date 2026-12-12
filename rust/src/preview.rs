@@ -1,15 +1,15 @@
 //! Operation-linked previews generated in a private staging directory, then securely adopted.
 
-use crate::{document::Entry, process, workspace::Workspace, xml};
+use crate::{document::DocumentLock, process, workspace::Workspace, xml};
 use std::path::Path;
 
 pub fn operation_preview(
     workspace: &Workspace,
-    entry: &Entry,
+    lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
 ) -> Option<String> {
-    match operation_preview_inner(workspace, entry, operation, phase) {
+    match operation_preview_inner(workspace, lock, operation, phase) {
         Ok(path) => Some(path),
         Err(error) => {
             eprintln!(
@@ -23,10 +23,11 @@ pub fn operation_preview(
 
 fn operation_preview_inner(
     workspace: &Workspace,
-    entry: &Entry,
+    lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
 ) -> Result<String, String> {
+    let entry = lock.entry;
     let binary = process::inkscape_binary().ok_or("Inkscape is unavailable")?;
     let bytes = workspace.read(entry.root, &entry.working(), workspace.max_input)?;
     let document = xml::parse(&bytes, workspace.max_input)?;
@@ -92,8 +93,20 @@ fn operation_preview_inner(
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("render failed".into());
     }
+    publish(workspace, lock, operation, phase, &png)
+}
+
+fn publish(
+    workspace: &Workspace,
+    lock: &DocumentLock<'_>,
+    operation: &str,
+    phase: &str,
+    png: &[u8],
+) -> Result<String, String> {
+    let entry = lock.entry;
     let relative = format!("artifacts/preview/op-{operation}-{phase}.png");
-    workspace.write_new(entry.root, &entry.directory().join(&relative), &png)?;
+    lock.verify(workspace)?;
+    workspace.write_new(entry.root, &entry.directory().join(&relative), png)?;
     Ok(relative)
 }
 
@@ -150,4 +163,32 @@ fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Entry;
+
+    #[test]
+    fn preview_cannot_recreate_or_write_into_a_replaced_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = Workspace {
+            roots: vec![root.clone()],
+            max_input: 4096,
+            max_output: 4096,
+        };
+        let entry = Entry::new(0, "source.svg".into());
+        workspace.ensure_directory(0, &entry.directory()).unwrap();
+        let lock = entry.lock(&workspace).unwrap();
+        let path = root.join(entry.directory());
+        std::fs::rename(&path, path.with_extension("moved")).unwrap();
+        let attempt = || publish(&workspace, &lock, "op_00000001", "after", b"preview");
+        assert!(attempt().is_err());
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(attempt().is_err());
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+    }
 }

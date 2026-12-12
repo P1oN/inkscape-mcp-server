@@ -1,7 +1,7 @@
 //! Shared edit transaction: policy, staged DOM, no-op, snapshots, preview and audit.
 
 use crate::{
-    document::{Entry, Registry},
+    document::{DocumentLock, Entry, Registry},
     preview, xml,
 };
 use libxml::tree::Document;
@@ -105,6 +105,19 @@ pub fn snapshot(
     label: Option<&str>,
     operation: Option<&str>,
 ) -> Result<Value, String> {
+    let lock = entry.lock(&registry.workspace)?;
+    crate::recovery::recover_document(registry, &lock)?;
+    snapshot_locked(registry, &lock, label, operation)
+}
+
+pub(crate) fn snapshot_locked(
+    registry: &Registry,
+    lock: &DocumentLock<'_>,
+    label: Option<&str>,
+    operation: Option<&str>,
+) -> Result<Value, String> {
+    let entry = lock.entry;
+    lock.verify(&registry.workspace)?;
     if operation.is_some_and(|id| !valid_id(id, "op_")) {
         return Err("invalid operation id".into());
     }
@@ -217,7 +230,8 @@ where
 {
     policy(risk, approval)?;
     let entry = registry.entries.get(id).ok_or("document id not found")?;
-    crate::recovery::recover_document(registry, entry)?;
+    let lock = entry.lock(&registry.workspace)?;
+    crate::recovery::recover_document(registry, &lock)?;
     let mut record = record(id, tool, risk, params, true);
     if PRE_AUDIT {
         persist(registry, entry, &record)?;
@@ -242,7 +256,9 @@ where
         }
     })?;
     let before = xml::serialize(&document);
-    let summary = match mutate(&mut document) {
+    let mutation = mutate(&mut document);
+    lock.verify(&registry.workspace)?;
+    let summary = match mutation {
         Ok(summary) => summary,
         Err(error) => {
             record["status"] = json!("discarded");
@@ -280,10 +296,10 @@ where
         persist(registry, entry, &record)?;
     }
     let preview_before =
-        preview::operation_preview(&registry.workspace, entry, &operation, "before");
-    let pre = snapshot(
+        preview::operation_preview(&registry.workspace, &lock, &operation, "before");
+    let pre = snapshot_locked(
         registry,
-        entry,
+        &lock,
         Some(&format!("pre-{tool}")),
         Some(&operation),
     )?;
@@ -292,12 +308,14 @@ where
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["updated_at"] = json!(now());
     persist(registry, entry, &record)?;
-    crate::recovery::prepare(registry, entry, &record, &bytes, &after)?;
+    let journal = crate::recovery::prepare(registry, &lock, &record, &bytes, &after)?;
+    lock.verify(&registry.workspace)?;
     if let Err(error) = registry
         .workspace
         .atomic_write(entry.root, &entry.working(), &after)
     {
         // A failed post-rename sync can report an error after replacement. Always restore bytes.
+        lock.verify(&registry.workspace)?;
         let rollback = registry
             .workspace
             .atomic_write(entry.root, &entry.working(), &bytes);
@@ -313,7 +331,9 @@ where
     }
     #[cfg(test)]
     after_working_test();
-    let preview_after = preview::operation_preview(&registry.workspace, entry, &operation, "after");
+    lock.verify(&registry.workspace)?;
+    let preview_after = preview::operation_preview(&registry.workspace, &lock, &operation, "after");
+    journal.verify_publication(registry, &lock)?;
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["status"] = json!("applied");
     record["updated_at"] = json!(now());
@@ -324,6 +344,7 @@ where
         record["previews"]["after"] = json!(path);
     }
     if persist(registry, entry, &record).is_err() {
+        journal.verify_publication(registry, &lock)?;
         let rollback = registry
             .workspace
             .atomic_write(entry.root, &entry.working(), &bytes);
@@ -337,7 +358,7 @@ where
     }
     // A durable applied record commits the edit; a failed journal cleanup is
     // harmless and is retried at the next explicit startup maintenance pass.
-    let _ = crate::recovery::finish(registry, entry, &operation);
+    let _ = crate::recovery::finish(registry, &lock, &operation);
     Ok(
         json!({"doc_id":id,"operation_id":operation,"snapshot_id":pre["snapshot_id"],
         "changed":true,"summary":summary,"preview_before":preview_before,"preview_after":preview_after}),
@@ -371,7 +392,8 @@ pub(crate) fn snapshot_source(
 
 pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value, String> {
     let entry = registry.entries.get(id).ok_or("document id not found")?;
-    crate::recovery::recover_document(registry, entry)?;
+    let lock = entry.lock(&registry.workspace)?;
+    crate::recovery::recover_document(registry, &lock)?;
     let source = snapshot_source(registry, entry, snapshot_id)?;
     let bytes = registry
         .workspace
@@ -389,20 +411,22 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
     );
     persist(registry, entry, &record)?;
     let operation = record["operation_id"].as_str().unwrap().to_owned();
-    let pre = snapshot(
+    let pre = snapshot_locked(
         registry,
-        entry,
+        &lock,
         Some(&format!("pre-restore before {snapshot_id}")),
         Some(&operation),
     )?;
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["updated_at"] = json!(now());
     persist(registry, entry, &record)?;
-    crate::recovery::prepare(registry, entry, &record, &before, &bytes)?;
+    let journal = crate::recovery::prepare(registry, &lock, &record, &before, &bytes)?;
+    lock.verify(&registry.workspace)?;
     if let Err(error) = registry
         .workspace
         .atomic_write(entry.root, &entry.working(), &bytes)
     {
+        lock.verify(&registry.workspace)?;
         let rollback = registry
             .workspace
             .atomic_write(entry.root, &entry.working(), &before);
@@ -417,9 +441,11 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
     }
     #[cfg(test)]
     after_working_test();
+    journal.verify_publication(registry, &lock)?;
     record["status"] = json!("applied");
     record["updated_at"] = json!(now());
     if persist(registry, entry, &record).is_err() {
+        journal.verify_publication(registry, &lock)?;
         let rollback = registry
             .workspace
             .atomic_write(entry.root, &entry.working(), &before);
@@ -432,7 +458,7 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
             "restore persistence failed; restore the recorded snapshot before retrying".into()
         });
     }
-    let _ = crate::recovery::finish(registry, entry, &operation);
+    let _ = crate::recovery::finish(registry, &lock, &operation);
     Ok(
         json!({"doc_id":id,"restored_from":snapshot_id,"operation_id":operation,
         "pre_restore_snapshot_id":pre["snapshot_id"],"restored_sha256":format!("{:x}", Sha256::digest(&bytes)),
@@ -453,6 +479,214 @@ fn valid_id(id: &str, prefix: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{batch, style, workspace::Workspace};
+
+    #[test]
+    #[ignore = "run by startup_skips_in_flight_edit_and_restore in an owned process"]
+    fn child_startup_sweep() {
+        let Some(root) = std::env::var_os("IMCP_TEST_SWEEP_ROOT") else {
+            return;
+        };
+        let other = Registry {
+            workspace: Workspace {
+                roots: vec![root.into()],
+                max_input: 52428800,
+                max_output: 104857600,
+            },
+            entries: indexmap::IndexMap::new(),
+        };
+        let summary = crate::retention::sweep(&other);
+        assert_eq!(summary["failures"], 0);
+        assert_eq!(summary["documents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            summary["documents"][0]["doc_id"],
+            std::env::var("IMCP_TEST_IDLE_ID").unwrap()
+        );
+        std::process::exit(17);
+    }
+
+    #[test]
+    fn replaced_document_directory_does_not_receive_applied_or_rollback() {
+        for restore_in_flight in [false, true] {
+            let (_dir, registry, id, original) = fixture();
+            let entry = &registry.entries[&id];
+            let directory = registry.workspace.roots[0].join(entry.directory());
+            let moved = directory.with_extension("moved");
+            let edit = || {
+                style::apply(
+                    &registry,
+                    "set_fill",
+                    &json!({"doc_id":id,"object_ids":["r"],"color":"red"}),
+                )
+            };
+            let initial = restore_in_flight.then(|| edit().unwrap());
+            AFTER_WORKING_TEST.with(|hook| {
+                let path = directory.clone();
+                let moved = moved.clone();
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::rename(&path, &moved).unwrap();
+                    std::fs::create_dir_all(path.join("working")).unwrap();
+                    std::fs::write(path.join("working/document.svg"), b"<svg/>").unwrap();
+                }));
+            });
+            let result = match initial {
+                Some(change) => restore(&registry, &id, change["snapshot_id"].as_str().unwrap()),
+                None => edit(),
+            };
+            assert!(result.unwrap_err().contains("document directory changed"));
+            assert_eq!(
+                std::fs::read(directory.join("working/document.svg")).unwrap(),
+                b"<svg/>"
+            );
+            assert!(!directory.join("operations").exists());
+            assert_eq!(
+                std::fs::read_dir(moved.join("recovery")).unwrap().count(),
+                1
+            );
+            assert_eq!(std::fs::read(moved.join("original.svg")).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn commit_refuses_changed_head_or_recovery_journal_without_overwriting_them() {
+        for restore_in_flight in [false, true] {
+            for interruption in [
+                "legacy recovery",
+                "foreign edit",
+                "removed journal",
+                "changed journal",
+            ] {
+                let (_dir, registry, id, _original) = fixture();
+                let directory = registry.workspace.roots[0].join(registry.entries[&id].directory());
+                let edit = || {
+                    style::apply(
+                        &registry,
+                        "set_fill",
+                        &json!({"doc_id":id,"object_ids":["r"],"color":"red"}),
+                    )
+                };
+                let initial = restore_in_flight.then(|| edit().unwrap());
+                let working = directory.join("working/document.svg");
+                let before = std::fs::read(&working).unwrap();
+                let (send, receive) = std::sync::mpsc::channel();
+                AFTER_WORKING_TEST.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        let journal = std::fs::read_dir(directory.join("recovery"))
+                            .unwrap()
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .path();
+                        let audit = directory
+                            .join("operations")
+                            .join(journal.file_name().unwrap());
+                        match interruption {
+                            "legacy recovery" => {
+                                std::fs::write(&working, before).unwrap();
+                                let mut record: Value =
+                                    serde_json::from_slice(&std::fs::read(&audit).unwrap())
+                                        .unwrap();
+                                record["status"] = json!("discarded");
+                                std::fs::write(&audit, serde_json::to_vec(&record).unwrap())
+                                    .unwrap();
+                                std::fs::remove_file(&journal).unwrap();
+                            }
+                            "foreign edit" => {
+                                std::fs::write(&working, b"<svg id='foreign'/>").unwrap()
+                            }
+                            "removed journal" => std::fs::remove_file(&journal).unwrap(),
+                            _ => std::fs::write(&journal, b"{}").unwrap(),
+                        }
+                        for path in [working, journal, audit] {
+                            send.send((path.clone(), std::fs::read(path).ok())).unwrap();
+                        }
+                    }));
+                });
+                let result = match initial {
+                    Some(change) => {
+                        restore(&registry, &id, change["snapshot_id"].as_str().unwrap())
+                    }
+                    None => edit(),
+                };
+                assert!(result.is_err(), "{interruption}: {result:?}");
+                let observed = receive.try_iter().collect::<Vec<_>>();
+                assert_eq!(observed.len(), 3);
+                for (path, expected) in observed {
+                    assert_eq!(std::fs::read(path).ok(), expected, "{interruption}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_skips_in_flight_edit_and_restore() {
+        let (_dir, mut registry, id, original) = fixture();
+        let idle = registry.open(&json!({"path":"fixture.svg"})).unwrap()["doc_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        snapshot(&registry, &registry.entries[&idle], None, None).unwrap();
+        let entry = &registry.entries[&id];
+        let working = registry.workspace.roots[0].join(entry.working());
+        let sweep_during_publication = || {
+            let root = registry.workspace.roots[0].clone();
+            let path = working.clone();
+            let idle = idle.clone();
+            AFTER_WORKING_TEST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let published = std::fs::read(&path).unwrap();
+                    let child = crate::process::run_bounded_with_env(
+                        &std::env::current_exe().unwrap(),
+                        &[
+                            "--exact".into(),
+                            "transaction::tests::child_startup_sweep".into(),
+                            "--ignored".into(),
+                            "--nocapture".into(),
+                        ],
+                        std::time::Duration::from_secs(10),
+                        4096,
+                        &[
+                            ("IMCP_TEST_SWEEP_ROOT", root.as_os_str()),
+                            ("IMCP_TEST_IDLE_ID", idle.as_ref()),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(std::fs::read(&path).unwrap(), published);
+                    assert_eq!(
+                        child.exit_code,
+                        17,
+                        "{}",
+                        String::from_utf8_lossy(&child.stderr)
+                    );
+                }));
+            });
+        };
+        sweep_during_publication();
+        let change = style::apply(
+            &registry,
+            "set_fill",
+            &json!({"doc_id": id, "object_ids": ["r"], "color": "red"}),
+        )
+        .unwrap();
+        assert_eq!(change["changed"], true);
+        assert_ne!(std::fs::read(&working).unwrap(), original);
+        sweep_during_publication();
+        let restored = restore(&registry, &id, change["snapshot_id"].as_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&working).unwrap(), original);
+        for result in [&change, &restored] {
+            let op = result["operation_id"].as_str().unwrap();
+            let audit = registry
+                .workspace
+                .read(entry.root, &record_path(entry, op), 65536)
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&audit).unwrap()["status"],
+                "applied"
+            );
+        }
+        let summary = crate::retention::sweep(&registry);
+        assert_eq!(summary["failures"], 0);
+        assert_eq!(summary["documents"].as_array().unwrap().len(), 2);
+    }
 
     fn fixture() -> (tempfile::TempDir, Registry, String, Vec<u8>) {
         let directory = tempfile::tempdir().unwrap();
@@ -794,7 +1028,8 @@ mod tests {
                 original
             );
             assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
-            assert!(crate::recovery::recover_document(&registry, entry).is_err());
+            let lock = entry.lock(&registry.workspace).unwrap();
+            assert!(crate::recovery::recover_document(&registry, &lock).is_err());
             assert_eq!(
                 registry
                     .workspace
@@ -806,7 +1041,7 @@ mod tests {
             std::fs::remove_file(&operations).unwrap();
             std::fs::rename(moved, operations).unwrap();
             assert_eq!(
-                crate::recovery::recover_document(&registry, entry).unwrap(),
+                crate::recovery::recover_document(&registry, &lock).unwrap(),
                 1
             );
             assert_eq!(
