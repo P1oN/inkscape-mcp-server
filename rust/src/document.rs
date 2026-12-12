@@ -3,6 +3,7 @@
 use crate::{workspace::Workspace, xml};
 use libxml::tree::{Document, Node};
 use serde_json::{Value, json};
+use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
 pub const INKSCAPE_NS: &str = "http://www.inkscape.org/namespaces/inkscape";
@@ -22,7 +23,82 @@ pub struct Entry {
     pub opened_at: String,
 }
 
+/// An active writer and startup maintenance must never recover the same document.
+/// Lock the existing directory, since publishing a working SVG replaces its inode.
+#[must_use]
+pub(crate) struct DocumentLock<'a> {
+    pub(crate) entry: &'a Entry,
+    directory: std::fs::File,
+}
+
+impl Drop for DocumentLock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: release our own open descriptor, even during a concurrent fork.
+        unsafe { libc::flock(self.directory.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+impl DocumentLock<'_> {
+    // A rename does not move the advisory lock to a new directory at this path.
+    // Leave the journal with the original directory if its name has been reused.
+    pub(crate) fn verify(&self, workspace: &Workspace) -> Result<(), String> {
+        let current = workspace
+            .directory_file(self.entry.root, &self.entry.directory())
+            .map_err(|_| "document directory changed or is unavailable")?;
+        verify_directory(&self.directory, &current)
+    }
+}
+
+pub(crate) fn verify_directory(
+    expected: &std::fs::File,
+    current: &std::fs::File,
+) -> Result<(), String> {
+    let identity = |file: &std::fs::File| {
+        file.metadata()
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|_| "document lock unavailable")
+    };
+    if identity(expected)? != identity(current)? {
+        return Err("document directory changed while locked".into());
+    }
+    Ok(())
+}
+
 impl Entry {
+    pub(crate) fn new(root: usize, source: String) -> Self {
+        Self {
+            id: format!("d_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            root,
+            source,
+            opened_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+        }
+    }
+
+    pub(crate) fn try_lock(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<Option<DocumentLock<'_>>, String> {
+        let directory = workspace.directory_file(self.root, &self.directory())?;
+        // SAFETY: a live, no-follow document directory descriptor owned by this guard.
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::WouldBlock => Ok(None),
+                _ => Err("document lock unavailable".into()),
+            };
+        }
+        let lock = DocumentLock {
+            entry: self,
+            directory,
+        };
+        lock.verify(workspace)?;
+        Ok(Some(lock))
+    }
+
+    pub(crate) fn lock(&self, workspace: &Workspace) -> Result<DocumentLock<'_>, String> {
+        self.try_lock(workspace)?
+            .ok_or_else(|| "document is busy; retry".into())
+    }
+
     pub fn directory(&self) -> PathBuf {
         Path::new(".inkscape-mcp/documents").join(&self.id)
     }
@@ -132,26 +208,17 @@ impl Registry {
             .map_err(|message| format!("Error calling tool '{tool}': {message}"))?;
         let mut result_summary = summary("", &document)
             .map_err(|message| format!("Error calling tool '{tool}': {message}"))?;
-        let id = self.seed_entry(root, source, bytes)?;
+        let entry = Entry::new(root, source);
+        self.seed_entry(&entry, &bytes)?;
+        let id = entry.id;
         result_summary["doc_id"] = json!(id);
         Ok(json!({"doc_id":id,"summary":result_summary,"persist_hint":PERSIST_HINT}))
     }
 
     /// Register immutable baseline/working bytes without requiring an inspection.
     /// Live sync mirrors the reference registry, including raw snapshots inspected later.
-    pub(crate) fn seed_entry(
-        &mut self,
-        root: usize,
-        source: String,
-        bytes: Vec<u8>,
-    ) -> Result<String, String> {
-        let id = format!("d_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let entry = Entry {
-            id: id.clone(),
-            root,
-            source,
-            opened_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
-        };
+    pub(crate) fn seed_entry(&mut self, entry: &Entry, bytes: &[u8]) -> Result<(), String> {
+        let root = entry.root;
         // Reject an unreadable/nonregular registry before creating document files.
         let index = Path::new(".inkscape-mcp/registry.json");
         let previous_index = match self.workspace.file_kind(root, Path::new(".inkscape-mcp"))? {
@@ -161,8 +228,8 @@ impl Registry {
                 .read_optional(root, index, self.workspace.max_output)?,
         };
         self.workspace
-            .write_new(root, &entry.directory().join("original.svg"), &bytes)?;
-        self.workspace.write_new(root, &entry.working(), &bytes)?;
+            .write_new(root, &entry.directory().join("original.svg"), bytes)?;
+        self.workspace.write_new(root, &entry.working(), bytes)?;
         for directory in [
             "snapshots",
             "operations",
@@ -208,8 +275,8 @@ impl Registry {
             // registration as an active in-memory document.
             return Err(error);
         }
-        self.entries.insert(id.clone(), entry);
-        Ok(id)
+        self.entries.insert(entry.id.clone(), entry.clone());
+        Ok(())
     }
 
     pub fn summary(&self, id: &str) -> Result<Value, String> {
@@ -227,7 +294,10 @@ impl Registry {
             .ok_or("doc_id must be a string")?;
         let entry = self.entries.get(id).ok_or("document id not found")?;
         // Reference ordering: even a refused reload keeps its pre-reload checkpoint.
-        let checkpoint = crate::transaction::snapshot(self, entry, Some("pre-reload"), None)?;
+        let lock = entry.lock(&self.workspace)?;
+        crate::recovery::recover_document(self, &lock)?;
+        let checkpoint =
+            crate::transaction::snapshot_locked(self, &lock, Some("pre-reload"), None)?;
         let original = entry.directory().join("original.svg");
         let previous_original =
             self.workspace

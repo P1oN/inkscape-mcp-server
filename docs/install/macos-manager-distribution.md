@@ -45,21 +45,31 @@ the historical local candidate evidence remains bound to its earlier bytes.
 The default application location is `~/Applications/Inkscape MCP Manager.app`.
 Current sources also recognize a verified Manager explicitly copied by the user to
 `/Applications/Inkscape MCP Manager.app`; it is used in place, without making a second
-per-user copy. Launching from the mounted image or Downloads retains the existing
-guarded per-user relocation/reopen flow.
+per-user copy. For a manual upgrade, quit Manager and replace it in its existing
+folder. Check **Versions and history** for the running app's path. On new
+images, double-click Manager and check the destination before confirming.
+Older images have a Finder shortcut to `/Applications`. Using that shortcut
+when the original app is in `~/Applications` creates a second copy.
+
+Opening Manager from a mounted image or Downloads checks the system destination
+before staging a per-user install and again before activation. If a system copy
+exists, relocation stops. Finder can copy files independently of Manager.
+When two distinct installations are visible, **Versions and history** also
+shows the other location. Manager never deletes either copy automatically.
+If the system destination is absent, the per-user install works as follows.
 The Manager stages a verified copy and asks to install/reopen it. A separate bundled
 helper waits for that Manager to exit before replacing the destination. A running
 destination app causes refusal; the installer never kills it. An inventory-bound
 journal restores interrupted directory moves and preserves later edits. Runtime state
 remains in `~/Library/Application Support/inkscape-mcp`.
 
-The DMG contains one Manager application and an `Applications` shortcut to `/Applications`.
-Its language-neutral presentation uses a light background, deliberately authored
-Bezier accents, a right-facing chevron and the Manager's own app icon. The filename
-labels are real Finder objects; the background contains only the product name.
-The background is a 720×480-point, 1×/2× TIFF; `.DS_Store` fixes the icon view,
-160-point icons, positions and window bounds without automating Finder or changing
-user preferences. These bounds set the initial size; Finder still permits resizing.
+The DMG shows a single, centered Manager application. Its background includes
+the product name, a double-click instruction and Bézier accents. Finder renders
+the app and its filename. Opening the app lets Manager choose a destination
+on the current Mac without embedding a build machine's home directory in the image.
+The background is a 720×480-point TIFF with 1× and 2× representations.
+`.DS_Store` sets the icon view, the 160-point icon's position and the initial window
+bounds without automating Finder or changing user preferences. Finder permits resizing.
 The artwork fades to white at its right/bottom edges to blend with the enlarged canvas.
 The TIFF is sealed inside the Manager's `Contents/Resources` before app signing,
 so no separate `.background` folder appears even when hidden files are shown.

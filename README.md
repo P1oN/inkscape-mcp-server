@@ -52,7 +52,8 @@ Inkscape. The [media guide](docs/media/README.md) lists all masters and exports.
 
 1. Open [GitHub Releases](https://github.com/P1oN/inkscape-mcp-server/releases) and download
    **Inkscape-MCP-Manager.dmg** from the current prerelease.
-2. Open the Manager and choose your clients and an existing SVG workspace.
+2. Double-click **Inkscape MCP Manager** in the disk image and check the proposed
+   folder. After Manager reopens, choose your clients and an existing SVG workspace.
 3. Review the installation and install the bundled runtime.
 4. Restart or reconnect your MCP client, then ask it to draw.
 

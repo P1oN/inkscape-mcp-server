@@ -23,6 +23,15 @@ fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("installation");
     mkdir(&root).unwrap();
+    // Match the two executable entry points in an installed profile. Never run
+    // these fixtures. All activation probes go through the staged runtime.
+    mkdir(&root.join("bin")).unwrap();
+    for name in ["inkscape-mcp", "inkscape-mcp-launcher"] {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = root.join("bin").join(name);
+        write(&entry, b"synthetic launcher").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     for name in ["runtime", "instructions", "staging", "backups", "history"] {
         mkdir(&root.join(name)).unwrap();
     }
@@ -167,6 +176,73 @@ fn next(f: &Fixture) -> Selector {
     next.current.tag = "v2".into();
     next.previous = Some(f.before.current.clone());
     next
+}
+
+fn history_path(root: &Path, selected: &Selector) -> PathBuf {
+    let key = FileIdentity::of(&serde_json::to_vec(&selected.current).unwrap()).sha256;
+    root.join("history").join(format!("{key}.json"))
+}
+
+fn legacy_history(root: &Path, before: &Selector, after: &Selector) -> PathBuf {
+    let path = history_path(root, after);
+    let record = Journal {
+        format: FORMAT,
+        id: uuid::Uuid::new_v4().to_string(),
+        before: before.clone(),
+        after: after.clone(),
+        skills: vec![],
+    };
+    write_json(&path, &record).unwrap();
+    path
+}
+
+fn runtime_selection(previous: &Selector, tag: &str) -> Selector {
+    let mut next = previous.clone();
+    next.previous = Some(previous.current.clone());
+    next.current.runtime.distribution_tag = tag.into();
+    next.current.tag = tag.into();
+    next
+}
+
+#[test]
+fn damaged_optional_origins_do_not_block_retained_text_or_verified_rollback() {
+    let f = fixture();
+    let old = runtime_selection(&f.before, "v0.1.10");
+    let active = runtime_selection(&old, "v0.1.9");
+    write_json(&f.root.join("active.json"), &old).unwrap();
+    let malformed = legacy_history(&f.root, &f.before, &old);
+    write(&malformed, b"broken history").unwrap();
+    activate(&f.root, old.clone(), active.clone(), &f.settings, None).unwrap();
+    assert_eq!(selector(&f.root).unwrap(), active);
+    let origins = |selection: &Selector| {
+        let record: Journal = json(&history_path(&f.root, selection)).unwrap();
+        f.root
+            .join("backups")
+            .join(record.id)
+            .join("instruction-releases.json")
+    };
+    let assert_unknown = |selection: &Selector| {
+        let record: Value = json(&origins(selection)).unwrap();
+        assert_eq!(record["before"], Value::Null);
+        assert_eq!(record["after"], Value::Null);
+    };
+    assert_unknown(&active);
+    write(&origins(&active), b"unreadable").unwrap();
+    let later = runtime_selection(&active, "v0.1.13");
+    activate(&f.root, active.clone(), later.clone(), &f.settings, None).unwrap();
+    assert_unknown(&later);
+    write(&origins(&later), b"unreadable").unwrap();
+    assert!(rollback(&f.root, &f.settings).unwrap().changed);
+    let reverted = selector(&f.root).unwrap();
+    assert_eq!(reverted.current, active.current);
+    assert_unknown(&reverted);
+    // The journal itself is still mandatory for rollback.
+    let path = history_path(&f.root, &reverted);
+    let mut corrupted: Journal = json(&path).unwrap();
+    corrupted.id = "..".into();
+    write_json(&path, &corrupted).unwrap();
+    assert!(rollback(&f.root, &f.settings).is_err());
+    assert_eq!(selector(&f.root).unwrap(), reverted);
 }
 
 fn stage_interrupted_update(f: &Fixture) -> Journal {
@@ -345,10 +421,20 @@ fn crash_recovery_at_each_move_boundary_is_idempotent_and_locked() {
         assert!(inkscape_mcp_rust::update::installer::recover(&f.root).is_err());
         child.kill().unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert_eq!(
-            inkscape_mcp_rust::update::installer::inspect(&f.root).unwrap()["recovery_required"],
-            true
-        );
+        // Discovery also inspects client registrations. Isolate them without
+        // changing the environment of parallel tests.
+        let home = f.root.parent().unwrap().join("home");
+        mkdir(&home.join(".codex")).unwrap();
+        let inspection = Command::new(env!("CARGO_BIN_EXE_inkscape-mcp-launcher"))
+            .args(["install-inspect", "--json", "--install-dir"])
+            .arg(&f.root)
+            .env("HOME", &home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .output()
+            .unwrap();
+        assert!(inspection.status.success());
+        let inspected: Value = serde_json::from_slice(&inspection.stdout).unwrap();
+        assert_eq!(inspected["recovery_required"], true);
         assert_eq!(
             inkscape_mcp_rust::update::installer::recover(&f.root).unwrap()["changed"],
             true,
@@ -515,9 +601,446 @@ fn same_release_completes_either_partial_order_and_review_binds_all_manifest_byt
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
+fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
+    use inkscape_mcp_rust::update::manager::{self, Component};
+    struct StopAtDownload<'a>(&'a Fake);
+    impl Transport for StopAtDownload<'_> {
+        fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
+            if url.ends_with(".tar.gz") {
+                return Err(format!("requested {url}"));
+            }
+            self.0.get(url, limit)
+        }
+    }
+    let f = fixture();
+    let mut stable = release_fixture(&f, "v1.1.0");
+    stable.prerelease = false;
+    stable.runtime.distribution_tag = stable.tag.clone();
+    stable.runtime.build_id = "stable-runtime".into();
+    let mut files = default_files();
+    files
+        .get_mut("initialize.txt")
+        .unwrap()
+        .extend_from_slice(b"\nStable text\n");
+    stable.instructions = manifest(&"a".repeat(40), &files);
+    let network = releases_fixture(std::slice::from_ref(&stable));
+    // Older signed installations carry no sortable release. Startup discovery
+    // must not offer an implicit replacement of either unknown component.
+    let mut legacy = f.before.clone();
+    legacy.current.tag = "bundled".into();
+    legacy.current.runtime.distribution_tag = "bundled".into();
+    legacy.current.instructions.version = "b".repeat(40);
+    write_json(&f.root.join("active.json"), &legacy).unwrap();
+    let checked = manager::check_bundled(&f.root, &network, &f.root, "stable", 27).unwrap();
+    assert_eq!(checked["update_available"], false);
+    for name in ["runtime", "instructions"] {
+        assert_eq!(checked["plan"][name]["changes"], false);
+        assert!(
+            checked["plan"][name]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("--release")
+        );
+    }
+    let explicit = manager::update(
+        &f.root,
+        &network,
+        Component::Both,
+        true,
+        Some("stable"),
+        Some(&stable.tag),
+        27,
+    )
+    .unwrap();
+    assert_eq!(explicit["plan"]["runtime"]["changes"], true);
+    assert_eq!(explicit["plan"]["instructions"]["changes"], true);
+    assert_eq!(selector(&f.root).unwrap(), legacy);
+    let mut old = f.before.current.clone();
+    old.tag = "v1.0.0".into();
+    old.runtime.distribution_tag = old.tag.clone();
+    old.instructions.version = "b".repeat(40);
+    for (ahead, behind, selected, skipped, origin) in [
+        (
+            Component::Instructions,
+            Component::Runtime,
+            "runtime",
+            "instructions",
+            "v1.2.0-beta.1",
+        ),
+        (
+            Component::Runtime,
+            Component::Instructions,
+            "instructions",
+            "runtime",
+            "v1.2.0-beta.1",
+        ),
+        (
+            Component::Instructions,
+            Component::Runtime,
+            "runtime",
+            "instructions",
+            "local-candidate",
+        ),
+        (
+            Component::Runtime,
+            Component::Instructions,
+            "instructions",
+            "runtime",
+            "local-candidate",
+        ),
+    ] {
+        let mut partial = f.before.clone();
+        partial.previous = Some(old.clone());
+        partial.current = old.clone();
+        partial.current.tag = origin.into();
+        match ahead {
+            Component::Runtime => {
+                partial.current.runtime.distribution_tag = partial.current.tag.clone();
+                partial.current.runtime.build_id = "preview-runtime".into();
+            }
+            _ => {
+                files
+                    .get_mut("initialize.txt")
+                    .unwrap()
+                    .extend_from_slice(b"\nPreview text\n");
+                partial.current.instructions = manifest(&"c".repeat(40), &files);
+            }
+        }
+        write_json(&f.root.join("active.json"), &partial).unwrap();
+        let first = Selector {
+            current: old.clone(),
+            ..f.before.clone()
+        };
+        let record = legacy_history(&f.root, &first, &partial);
+        let recorded = fs::read(&record).unwrap();
+        let check = |component, release| {
+            manager::update(
+                &f.root,
+                &network,
+                component,
+                true,
+                Some("stable"),
+                release,
+                27,
+            )
+            .unwrap()
+        };
+        for component in [behind, Component::Both] {
+            let checked = check(component, None);
+            assert_eq!(checked["update_available"], true);
+            assert_eq!(checked["plan"][selected]["changes"], true);
+            assert_eq!(checked["plan"][skipped]["changes"], false);
+            assert_eq!(
+                checked["plan"][skipped]["to"],
+                checked["plan"][skipped]["from"]
+            );
+        }
+        let blocked = check(ahead, None);
+        assert_eq!(blocked["update_available"], false);
+        let explicit = check(ahead, Some("v1.1.0"));
+        assert_eq!(explicit["update_available"], true);
+        assert!(explicit["plan"][skipped].get("manual_update").is_none());
+        if origin == "local-candidate" {
+            assert_eq!(blocked["plan"][skipped]["manual_update"], true);
+        } else {
+            assert!(blocked["plan"][skipped].get("manual_update").is_none());
+            assert!(
+                blocked["plan"][skipped]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("newer")
+            );
+            assert!(
+                explicit["plan"][skipped]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("downgrade")
+            );
+        }
+        assert_eq!(selector(&f.root).unwrap(), partial);
+        let apply = |component, checked: &Value| {
+            manager::update_reviewed(
+                &f.root,
+                &StopAtDownload(&network),
+                component,
+                false,
+                Some("stable"),
+                Some(&stable.tag),
+                27,
+                checked["review_id"].as_str(),
+            )
+            .unwrap_err()
+        };
+        let asset = |component| match component {
+            Component::Instructions => "text.tar.gz",
+            _ => "runtime.tar.gz",
+        };
+        let automatic = check(Component::Both, None);
+        let reviewed = manager::update_reviewed(
+            &f.root,
+            &network,
+            Component::Both,
+            true,
+            Some("stable"),
+            Some(&stable.tag),
+            27,
+            automatic["review_id"].as_str(),
+        )
+        .unwrap();
+        assert_eq!(reviewed["plan"], automatic["plan"]);
+        assert_eq!(reviewed["review_id"], automatic["review_id"]);
+        assert!(reviewed["plan"][selected].get("manual_update").is_none());
+        if origin == "local-candidate" {
+            assert_eq!(reviewed["plan"][skipped]["manual_update"], true);
+        }
+        assert!(apply(Component::Both, &automatic).ends_with(asset(behind)));
+        assert!(apply(ahead, &explicit).ends_with(asset(ahead)));
+        assert!(apply(ahead, &automatic).contains("reviewed update changed"));
+        // The Manager pins a reviewed automatic offer. Its --release must
+        // not turn a skipped component into an explicit downgrade.
+        let pinned = manager::update_reviewed(
+            &f.root,
+            &network,
+            ahead,
+            false,
+            Some("stable"),
+            Some(&stable.tag),
+            27,
+            blocked["review_id"].as_str(),
+        )
+        .unwrap();
+        assert_eq!(pinned["changed"], false);
+        assert_eq!(pinned["plan"], blocked["plan"]);
+        partial.channel = "stable".into();
+        assert_eq!(selector(&f.root).unwrap(), partial);
+        assert_eq!(fs::read(&record).unwrap(), recorded);
+        fs::remove_file(record).unwrap();
+        assert_eq!(fs::read_dir(f.root.join("history")).unwrap().count(), 0);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn missing_legacy_history_or_damaged_origin_requires_explicit_text_replacement() {
+    use inkscape_mcp_rust::update::manager::{self, Component};
+    let f = fixture();
+    let mut original = f.before.clone();
+    original.current.tag = "v0.1.12".into();
+    original.current.instructions.version = "a".repeat(40);
+    let first = runtime_selection(&original, "v0.1.10");
+    let second = runtime_selection(&first, "v0.1.9");
+    let earlier = legacy_history(&f.root, &original, &first);
+    let active = legacy_history(&f.root, &first, &second);
+    write_json(&f.root.join("active.json"), &second).unwrap();
+    let mut release = release_fixture(&f, "v0.1.11");
+    release.runtime.distribution_tag = release.tag.clone();
+    release.runtime.build_id = "eleven".into();
+    release.instructions = next(&f).current.instructions;
+    let network = releases_fixture(std::slice::from_ref(&release));
+    let check = |component, pin| {
+        manager::update(&f.root, &network, component, true, None, pin, 27).unwrap()
+    };
+    let known = check(Component::Both, None);
+    assert_eq!(known["plan"]["instructions"]["changes"], false);
+    assert!(
+        known["plan"]["instructions"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("newer")
+    );
+    let unknown = || {
+        let automatic = check(Component::Both, None);
+        assert_eq!(automatic["plan"]["instructions"]["changes"], false);
+        assert!(
+            automatic["plan"]["instructions"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("--release")
+        );
+        assert_eq!(automatic["plan"]["runtime"]["changes"], true);
+        let pinned = manager::update_reviewed(
+            &f.root,
+            &network,
+            Component::Both,
+            true,
+            None,
+            Some(&release.tag),
+            27,
+            automatic["review_id"].as_str(),
+        )
+        .unwrap();
+        assert_eq!(pinned["plan"], automatic["plan"]);
+        assert_eq!(
+            check(Component::Instructions, Some(&release.tag))["update_available"],
+            true
+        );
+        assert_eq!(selector(&f.root).unwrap(), second);
+    };
+    fs::remove_file(earlier).unwrap();
+    unknown();
+    // A restored record for the same pair can belong to a different chain.
+    let mut unrelated = original.clone();
+    unrelated.current.tag = "v0.1.8".into();
+    let other_first = runtime_selection(&unrelated, "v0.1.10");
+    assert_eq!(other_first.current, first.current);
+    legacy_history(&f.root, &unrelated, &other_first);
+    unknown();
+    legacy_history(&f.root, &original, &first);
+    let record: Journal = json(&active).unwrap();
+    let backup = f.root.join("backups").join(&record.id);
+    mkdir(&backup).unwrap();
+    write(&backup.join("instruction-releases.json"), b"broken sidecar").unwrap();
+    unknown();
+    write(&active, b"broken history").unwrap();
+    unknown();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn review_binds_both_executables_and_rejects_a_damaged_bootstrap() {
+    use inkscape_mcp_rust::update::manager::{self, Component};
+    let f = fixture();
+    let release = release_fixture(&f, "v2.0.0");
+    let network = releases_fixture(std::slice::from_ref(&release));
+    let review = manager::update(&f.root, &network, Component::Both, true, None, None, 27).unwrap();
+    let apply = |token| {
+        manager::update_reviewed(
+            &f.root,
+            &network,
+            Component::Both,
+            false,
+            None,
+            Some(&release.tag),
+            27,
+            token,
+        )
+    };
+    for name in ["bin/inkscape-mcp", "bin/inkscape-mcp-launcher"] {
+        let entry = f.root.join(name);
+        let receipt = f.root.join("bootstrap.json");
+        fs::write(&entry, b"modified executable").unwrap();
+        assert!(
+            apply(review["review_id"].as_str())
+                .unwrap_err()
+                .contains("reviewed update changed")
+        );
+        write_json(&receipt, &bootstrap_identity(b"synthetic launcher")).unwrap();
+        assert!(
+            apply(None)
+                .unwrap_err()
+                .contains("Repair the installed launcher")
+        );
+        assert_eq!(selector(&f.root).unwrap(), f.before);
+        fs::write(entry, b"synthetic launcher").unwrap();
+        assert_eq!(apply(None).unwrap()["changed"], false);
+        fs::remove_file(receipt).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn update_releases_the_lock_for_every_request_and_rejects_changed_inputs() {
+    use inkscape_mcp_rust::update::manager::{self, Component};
+    use std::os::unix::fs::PermissionsExt;
+    struct Racing<'a> {
+        installation: &'a Fixture,
+        network: Fake,
+        mutation: &'a str,
+    }
+    impl Transport for Racing<'_> {
+        fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
+            let f = self.installation;
+            let _lock = Lock::acquire(&f.root).expect("network call blocked offline reconnect");
+            if url.ends_with("runtime.tar.gz") {
+                match self.mutation {
+                    name @ ("bin/inkscape-mcp" | "bin/inkscape-mcp-launcher") => {
+                        fs::write(f.root.join(name), b"changed but executable").unwrap();
+                    }
+                    "permissions" => fs::set_permissions(
+                        f.root.join("bin/inkscape-mcp"),
+                        fs::Permissions::from_mode(0o600),
+                    )
+                    .unwrap(),
+                    "settings" => {
+                        let mut settings = f.settings.clone();
+                        settings
+                            .environment
+                            .insert("INKSCAPE_MCP_LIVE_ENABLED".into(), "true".into());
+                        write_json(&f.root.join("settings.json"), &settings)?;
+                    }
+                    "selector" => {
+                        let mut selected = f.before.clone();
+                        selected.channel = "stable".into();
+                        write_json(&f.root.join("active.json"), &selected)?;
+                    }
+                    journal => write(&f.root.join(journal), b"pending")?,
+                }
+            }
+            self.network.get(url, limit)
+        }
+    }
+    let f = fixture();
+    for mutation in [
+        "permissions",
+        "bin/inkscape-mcp",
+        "bin/inkscape-mcp-launcher",
+        "settings",
+        "selector",
+        "transaction.json",
+        "installation-journal.json",
+        "manager-journal.json",
+        "bootstrap.json",
+        "manager-last.json",
+    ] {
+        let mut next = release_fixture(&f, "v2.0.0");
+        next.runtime.build_id = "runtime-two".into();
+        next.runtime.distribution_tag = next.tag.clone();
+        let mut network = releases_fixture(std::slice::from_ref(&next));
+        network.0.insert(
+            download::asset_url(&next.tag, &next.runtime.asset.name).unwrap(),
+            b"fixture".to_vec(),
+        );
+        let racing = Racing {
+            installation: &f,
+            network,
+            mutation,
+        };
+        let failure = manager::update(&f.root, &racing, Component::Runtime, false, None, None, 27)
+            .unwrap_err();
+        assert!(
+            failure.contains("installation changed"),
+            "{mutation}: {failure}"
+        );
+        assert_eq!(selector(&f.root).unwrap().current, f.before.current);
+        assert_eq!(fs::read_dir(f.root.join("staging")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(f.root.join("history")).unwrap().count(), 0);
+        match mutation {
+            name @ ("bin/inkscape-mcp" | "bin/inkscape-mcp-launcher") => {
+                fs::write(f.root.join(name), b"synthetic launcher").unwrap();
+            }
+            "permissions" => fs::set_permissions(
+                f.root.join("bin/inkscape-mcp"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap(),
+            "settings" => write_json(&f.root.join("settings.json"), &f.settings).unwrap(),
+            "selector" => write_json(&f.root.join("active.json"), &f.before).unwrap(),
+            name => fs::remove_file(f.root.join(name)).unwrap(),
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
 fn discovery_skips_incompatible_releases_but_refuses_corrupt_manifests() {
     let f = fixture();
     let release = release_fixture(&f, "v2.0.0");
+    let latest = release_fixture(&f, "v2.1.0");
+    let unsorted = releases_fixture(&[release.clone(), latest.clone()]);
+    assert_eq!(
+        download::discover_compatible(&unsorted, "prerelease", None, 27).unwrap(),
+        latest
+    );
     let mut incompatible = release.clone();
     incompatible.tag = "v3.0.0".into();
     incompatible.runtime.launcher_minimum = LAUNCHER_VERSION + 1;
@@ -591,10 +1114,50 @@ fn startup_checks_prepared_but_uninstalled_components_and_never_mutates() {
     );
     let mut changed = release.clone();
     changed.runtime.build_id = "new-runtime".into();
+    changed.runtime.distribution_tag = changed.tag.clone();
     let result =
         manager::check_bundled(&f.root, &fake_for(&changed), &bundle, "prerelease", 27).unwrap();
     assert_eq!(result["update_available"], true);
     assert_eq!(result["baseline"], "bundled");
+    write_json(
+        &bundle.join("offline-components.json"),
+        &json!({"runtime_build":f.before.current.runtime.build_id,"distribution":"local-candidate"}),
+    ).unwrap();
+    let local =
+        manager::check_bundled(&f.root, &fake_for(&changed), &bundle, "prerelease", 27).unwrap();
+    assert_eq!(local["update_available"], false);
+    assert_eq!(local["plan"]["runtime"]["manual_update"], true);
+    assert!(local["plan"]["instructions"].get("manual_update").is_none());
+    // The offline distribution can reuse an earlier runtime, with a separate
+    // SemVer label for its instruction bundle.
+    write_json(
+        &bundle.join("offline-components.json"),
+        &json!({"runtime_build":f.before.current.runtime.build_id,"distribution":"v3.0.0","runtime_distribution":"v1.0.0"}),
+    ).unwrap();
+    let available = |candidate: &ReleaseManifest| {
+        manager::check_bundled(&f.root, &fake_for(candidate), &bundle, "prerelease", 27).unwrap()["update_available"].clone()
+    };
+    let mut text = f.before.current.instructions.clone();
+    text.version = "v1.0.0".into();
+    write_json(&bundle.join("instructions/manifest.json"), &text).unwrap();
+    let mut changed_text = release.clone();
+    let mut files = default_files();
+    files
+        .get_mut("initialize.txt")
+        .unwrap()
+        .extend_from_slice(b"\nTarget text\n");
+    changed_text.instructions = manifest("v2.0.0", &files);
+    assert_eq!(
+        (available(&changed), available(&changed_text)),
+        (json!(true), json!(true))
+    );
+    // Legacy metadata has only the distribution as a runtime baseline.
+    write_json(
+        &bundle.join("offline-components.json"),
+        &json!({"runtime_build":f.before.current.runtime.build_id,"distribution":"v3.0.0"}),
+    )
+    .unwrap();
+    assert_eq!(available(&changed), false);
     assert!(manager::check_bundled(&f.root, &fake_for(&changed), &bundle, "stable", 27).is_err());
     assert!(
         manager::check_bundled(&f.root, &Fake(BTreeMap::new()), &bundle, "prerelease", 27).is_err()
@@ -845,6 +1408,7 @@ fn disconnected_client_is_removed_from_legacy_records() {
 
 #[test]
 fn launcher_version_reports_verified_installed_bytes_instead_of_the_actor() {
+    use std::os::unix::fs::PermissionsExt;
     let f = fixture();
     mkdir(&f.root.join("bin")).unwrap();
     let bytes = b"older installed launcher; must never execute";
@@ -865,10 +1429,20 @@ fn launcher_version_reports_verified_installed_bytes_instead_of_the_actor() {
         assert!(output.status.success());
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    // A matching hash alone cannot make an entry point launchable.
+    assert_eq!(version()["bootstrap_damaged"], true);
+    let entry = f.root.join("bin/inkscape-mcp");
+    for path in [&entry, &f.root.join("bin/inkscape-mcp-launcher")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let verified = version();
     assert_eq!(verified["launcher_build"], "older-bootstrap");
     assert_ne!(verified["installer_build"], verified["launcher_build"]);
-    write(&f.root.join("bin/inkscape-mcp"), b"changed launcher").unwrap();
+    fs::write(&entry, b"changed launcher").unwrap();
+    assert_ne!(
+        fs::metadata(&entry).unwrap().permissions().mode() & 0o100,
+        0
+    );
     let damaged = version();
     assert!(damaged["launcher_build"].is_null());
     assert_eq!(damaged["bootstrap_damaged"], true);

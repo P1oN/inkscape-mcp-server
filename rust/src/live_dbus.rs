@@ -336,9 +336,7 @@ pub(crate) mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::{path::PathBuf, time::Duration};
     pub(crate) fn fixture(mode: &str, cap: usize) -> (tempfile::TempDir, Dbus, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let log = root.path().join("calls.jsonl");
-        let binary = crate::native_test_fixture::install(root.path(), mode, "dbus");
+        let (root, bus, log) = crate::live_bus::tests::fixture(mode, "dbus");
         let fixture: Value = serde_json::from_str(include_str!(
             "../../migration/contracts/dbus-backend-cases.json"
         ))
@@ -350,8 +348,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let mut backend = Dbus::new(Bus::new(binary, Duration::from_secs(1), 8192), cap);
+        let mut backend = Dbus::new(bus, cap);
         backend.connect().unwrap();
+        backend.bus.timeout = Duration::from_secs(1);
         (root, backend, log)
     }
     fn calls(log: &Path) -> Vec<Value> {

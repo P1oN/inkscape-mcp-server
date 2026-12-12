@@ -5,6 +5,19 @@ Detailed checkpoint evidence is indexed in [history](docs/history/README.md).
 
 ## Unreleased
 
+## v0.1.13 — 2026-12-12, prerelease
+
+- Open the single Manager icon in the DMG to review installation in
+  `~/Applications`. See update status in a compact window and expand component
+  versions and history on demand. A local build explains manual replacement.
+- Check and repair a connection without downgrading its Runtime. Review removal,
+  preserve custom skills and recover an interrupted uninstall from a private backup.
+- Keep edits and recovery under a document lock, verify snapshot ownership and
+  check each rendered preview before publishing it. Refuse a managed selection
+  edit if its targets changed during preview.
+
+## Earlier changes since v0.1.2
+
 - Add opt-in independent instruction/runtime updates through a permanent native launcher,
   verified GitHub assets, compatibility checks, skill merges and recoverable rollback.
 - Add a native macOS management app and CI/publication assets, including compatible

@@ -538,6 +538,40 @@ fn native_signed_manager_replacement_restart_and_recovery() {
         checked: std::cell::Cell::new(false),
         ..concurrent
     };
+    // Simulate a manual replacement at the same path. The prepared online
+    // update cannot activate, but the replacement can discard its exact stage.
+    let abandoned = prepare_online_verified(
+        &root,
+        &old,
+        manifest.clone(),
+        "prerelease",
+        &responsive,
+        &helper,
+    )
+    .unwrap();
+    let pending = load(&root, "manager-prepared.json").unwrap();
+    let saved = root.join("saved-fixture.app");
+    fs::rename(&old, &saved).unwrap();
+    fs::rename(&candidate, &old).unwrap();
+    assert!(verify_prepared(&root, &pending, abandoned["review_id"].as_str().unwrap()).is_err());
+    let discarded = run(Command::new(old.join(release::HELPER))
+        .args([
+            "manager-online-cancel",
+            "--preparation",
+            &pending.id,
+            "--install-dir",
+        ])
+        .arg(&root)
+        .arg("--json"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&discarded).unwrap()["manager_cancelled"],
+        true
+    );
+    assert!(absent(&pending.stage) && absent(&root.join("manager-prepared.json")));
+    assert_eq!(inventory(&old, 128 * 1024 * 1024).unwrap(), manifest.files);
+    fs::rename(&old, &candidate).unwrap();
+    fs::rename(&saved, &old).unwrap();
+    responsive.checked.set(false);
     let prepared = prepare_online_verified(
         &root,
         &old,
@@ -550,6 +584,32 @@ fn native_signed_manager_replacement_restart_and_recovery() {
     assert!(responsive.checked.get());
     let plan = load(&root, "manager-prepared.json").unwrap();
     assert_eq!(plan.online.as_ref().unwrap().bootstrap.len(), 3);
+    // Reopening a matching review must not create a second stage or fetch
+    // the asset again. A different channel cannot replace the saved plan.
+    responsive.checked.set(false);
+    let repeated = prepare_online_verified(
+        &root,
+        &old,
+        manifest.clone(),
+        "prerelease",
+        &responsive,
+        &helper,
+    )
+    .unwrap();
+    assert_eq!(repeated, prepared);
+    assert!(
+        prepare_online_verified(
+            &root,
+            &old,
+            manifest.clone(),
+            "stable",
+            &responsive,
+            &helper,
+        )
+        .is_err()
+    );
+    assert!(!responsive.checked.get());
+    require_current_plan(&root, &plan).unwrap();
     // Real publication and rollback through each durable state, followed by actual
     // permanent-launcher discovery against the current contract and workspace call.
     for boundary in [
@@ -635,6 +695,10 @@ fn native_signed_manager_replacement_restart_and_recovery() {
     );
     assert!(first.try_wait().unwrap().is_none() && second.try_wait().unwrap().is_none());
     assert!(!root.join("manager-journal.json").exists());
+    assert_eq!(
+        json::<Value>(&root.join("manager-outcome.json")).unwrap(),
+        prepared_receipt(&plan.id, false)
+    );
     write(&first_marker, b"owned exit").unwrap();
     write(&second_marker, b"owned exit").unwrap();
     assert!(first.wait().unwrap().success());

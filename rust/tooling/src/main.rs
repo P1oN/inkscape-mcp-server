@@ -49,7 +49,7 @@ fn run() -> Result<()> {
             )?;
             Ok(())
         }
-        "build-distribution" => distribution::run(&args),
+        "build-distribution" | "build-local-candidate" => distribution::run(&args),
         "resume-notarization" => distribution::resume(&args),
         "installer-acceptance" => installer_acceptance::run(&args),
         "update-acceptance" => update_acceptance::run(&args),
@@ -86,7 +86,7 @@ fn run() -> Result<()> {
         "manifests" => wire::manifests(&args),
         "help" => {
             println!(
-                "inkscape-mcp-tools: bootstrap-native | build-package | build-distribution | resume-notarization | source-archive | discovery | manifests | sync-authoring-guidance | build-instructions | build-update-manifest\nAcceptance: installer-acceptance | update-acceptance; package, doctor, notices, launcher, sentry-setup, client, install, socket, security, frame, startup, responsiveness, defects, diagnostic, compare, special-file, renderer, authoring, live-workflow, engine-routes (append -acceptance).\nExplicit native GUI phases: native-gui | native-inx | native-socket.\nSee CONTRIBUTING.md for arguments and ownership requirements."
+                "inkscape-mcp-tools: bootstrap-native | build-package | build-distribution | build-local-candidate | resume-notarization | source-archive | discovery | manifests | sync-authoring-guidance | build-instructions | build-update-manifest\nAcceptance: installer-acceptance | update-acceptance; package, doctor, notices, launcher, sentry-setup, client, install, socket, security, frame, startup, responsiveness, defects, diagnostic, compare, special-file, renderer, authoring, live-workflow, engine-routes (append -acceptance).\nExplicit native GUI phases: native-gui | native-inx | native-socket.\nSee CONTRIBUTING.md for arguments and ownership requirements."
             );
             Ok(())
         }

@@ -104,9 +104,8 @@ fn manager_input(path: &Path, executable: &Path) -> bool {
 pub(super) fn bundled_manager_input(path: &Path) -> bool {
     std::env::current_exe().is_ok_and(|exe| manager_input(path, &exe))
 }
-pub(super) fn guarded_read(path: &Path) -> Result<()> {
-    let managed_system_app = path
-        .strip_prefix("/Applications")
+fn managed_system_bundle(path: &Path) -> Option<std::path::PathBuf> {
+    path.strip_prefix("/Applications")
         .ok()
         .and_then(|p| p.components().next())
         .map(|c| Path::new("/Applications").join(c.as_os_str()))
@@ -114,16 +113,22 @@ pub(super) fn guarded_read(path: &Path) -> Result<()> {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             name == "Inkscape MCP Manager.app"
                 || [
-                    ".inkscape-mcp-manager-stage-",
-                    ".inkscape-mcp-manager-backup-",
+                    (".inkscape-mcp-manager-stage-", ".app"),
+                    (".inkscape-mcp-manager-backup-", ".app"),
+                    (".inkscape-mcp-manager-discard-", ".noindex"),
                 ]
                 .iter()
-                .any(|prefix| {
+                .any(|(prefix, suffix)| {
                     name.strip_prefix(prefix)
-                        .and_then(|s| s.strip_suffix(".app"))
-                        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+                        .and_then(|s| s.strip_suffix(suffix))
+                        .is_some_and(|s| {
+                            uuid::Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s)
+                        })
                 })
-        });
+        })
+}
+pub(super) fn guarded_read(path: &Path) -> Result<()> {
+    let managed_system_app = managed_system_bundle(path);
     let manager_app = std::env::current_exe()
         .ok()
         .as_deref()
@@ -381,6 +386,23 @@ pub fn active() -> Result<&'static Instructions> {
 #[cfg(test)]
 mod source_guard_tests {
     use super::*;
+    #[test]
+    fn retired_manager_read_exception_requires_the_exact_sibling() {
+        let name = format!(".inkscape-mcp-manager-discard-{}", uuid::Uuid::new_v4());
+        let allowed = Path::new("/Applications").join(format!("{name}.noindex"));
+        assert_eq!(
+            managed_system_bundle(&allowed.join("Contents/file")).as_ref(),
+            Some(&allowed)
+        );
+        for path in [
+            format!("/Applications/{name}.app"),
+            format!("/Applications/{name}.noindex.backup"),
+            format!("/Applications/other/{name}.noindex"),
+            "/Applications/.inkscape-mcp-manager-discard-invalid.noindex".into(),
+        ] {
+            assert!(managed_system_bundle(Path::new(&path)).is_none());
+        }
+    }
     #[test]
     fn applications_exception_requires_root_admin_and_denies_world_write() {
         assert!(is_admin_applications(0, 80, 0o775, true));

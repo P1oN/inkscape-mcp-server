@@ -18,11 +18,12 @@ pub fn engine_fixture() {
         return;
     }
     let slow = || {
-        fs::write(
-            std::env::var_os("IMCP_CANCEL_READY").unwrap(),
-            std::process::id().to_string(),
-        )
-        .unwrap();
+        // The parent treats the file's existence as the readiness signal.
+        // Publish only once the complete PID can be read.
+        let ready = std::path::PathBuf::from(std::env::var_os("IMCP_CANCEL_READY").unwrap());
+        let mut pending = tempfile::NamedTempFile::new_in(ready.parent().unwrap()).unwrap();
+        write!(pending, "{}", std::process::id()).unwrap();
+        pending.persist_noclobber(ready).unwrap();
         std::thread::sleep(Duration::from_secs(60));
     };
     if args.iter().any(|s| s == "--shell") {

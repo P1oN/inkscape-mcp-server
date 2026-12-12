@@ -71,6 +71,14 @@ The default update channel is stable. Explicitly opt into prereleases with
 version. A successful explicit update saves the channel, including a component no-op.
 `--check` is read-only and does not save a channel or recover interrupted transactions.
 
+A differing component installed from a private `local-candidate` build cannot
+be ordered against a release by its build ID. An automatic check keeps it and
+marks its plan row with `manual_update: true` and `changes: false`. Other
+components with comparable versions remain eligible. To deliberately replace
+the local component, review the desired release with `--check --release vX.Y.Z`
+before explicitly selecting that release. Confirming a different component's
+review does not authorize replacement of the local build.
+
 Instruction updates contain server initialization, shared authoring guidance, prompt text
 and the managed skill. Prompt names/arguments, schemas, typed tool implementations,
 workspace guards and approval enforcement remain compiled. Runtime-only updates preserve
@@ -113,11 +121,70 @@ The app calls fixed CLI commands with JSON results; all download, merge, compati
 transaction and recovery logic stays in Rust. Update failures and reconnect/reload requests
 are displayed in the window. It does not launch Inkscape or restart clients.
 
-Checks use the selected stable/prerelease channel, validated release contracts and actual
-installed component identities. Before installation is complete, they use sealed offline
-runtime/text metadata without requiring settings.json. Numeric release ordering prevents
-an older release being offered over a newer installed distribution. A different unpublished
-build can still be offered when its distribution has no comparable version.
+### Edit an existing connection
+
+On a verified installation, choose the folder, Inkscape app or clients, then use
+**Review changes** and **Save settings**. Manager checks the connection with the selected
+runtime and instructions. The folder picker changes the first workspace root. Additional
+roots retain their order. Already connected clients keep their registrations. Select
+**Add missing agent skill** to add a skill. Unchecking a client leaves it connected.
+Reconnect your MCP client after saving to load the new workspace.
+
+Settings changes preserve the active pair, permanent launcher and component rollback
+history. A changed profile invalidates the reviewed settings. Check the installation and
+review again. Use **Check connection…** and **Repair connection…** to inspect a
+problem. If Inkscape moved, select its new location. For a damaged launcher, use
+**Review repair** and check the files before **Repair now**. If the permanent
+launcher lost its Runtime verification receipt, repair rechecks the signed files
+before recording that verification. The current wizard keeps
+the verified Runtime, instructions, workspace, client registrations, skills and rollback
+record. Reconnect missing workspace volumes first. If Manager cannot verify the installed
+pair, it stops. Older installers can still submit an explicit folder change together
+with launcher repair. Rollback stops if restoring a
+previous installation would remove the launcher or undo its executable permissions.
+
+### Recent saved versions
+
+`install-inspect` includes `update_history` for the selected installation. Each row
+names the `component` (Runtime, Instructions or Manager), its `from` and `to` labels
+and a `when` value in Unix seconds. The `time_source` is `record_modified`. This is
+the saved file's modification time. The records do not store exact activation
+times, and restoring a backup can change the displayed date.
+
+Inspection follows up to four saved selections from the current pair, including
+a matching wizard installation, and checks the last committed online Manager
+update. Unchanged components are omitted. A short identifier can stand in for an
+unknown release. The earlier Manager is identified by the first eight hexadecimal
+digits of its executable's SHA-256 digest.
+
+These records can be overwritten when a pair is selected again. Rollbacks can
+therefore shorten the list. The reader stops at a repeated or unverifiable link
+and reads less than 2 MiB of additional local data. Missing or unsafe records
+can leave gaps. Pending recovery returns an empty list. Inspection never repairs
+records or runs an earlier version.
+
+### Choose versions
+
+Discovery considers up to ten pages of 100 releases on the selected channel. Manager
+tries the highest semantic version first, skips incompatible releases and stops on
+invalid update metadata. It compares the runtime's distribution and instruction source
+separately, including when a new distribution reuses an earlier runtime. For example,
+after an instructions-only update to v1.2.0-beta.1 with runtime v1.0.0, a Stable check
+can offer runtime v1.1.0 and keep the newer instructions. The reviewed plan explains
+each component choice. The release pinned by the review cannot authorize a different
+plan. An explicit CLI `--release` can select an older version.
+
+New component transactions record the instruction source alongside their rollback
+backup. For old installations with commit hashes as instruction labels, discovery
+examines up to 16 earlier selections. For ambiguous history or a legacy `bundled`
+label of unknown age, automatic updates keep that component. Select a known version
+with `--release` to replace it. A missing or unreadable source record cannot establish
+the installed instruction version. Runtime-only updates and rollback can proceed
+when this optional history is missing and the transaction itself is intact.
+Discovery and downloads release the installation lock. Activation acquires it
+again and verifies the selection, both launcher files, settings and review
+before writing. Before first installation, checks use bundled metadata.
+
 Manual **Check updates** remains available before installation. A first-launch offer
 explains that the offline installation must be completed before applying an online update.
 **Review update**, **Instructions only** and **Runtime only** show the verified component
@@ -137,9 +204,9 @@ validated staged instruction bundle. A similar path name alone, an unknown basel
 unverified skill is preserved; deselect that client or reconcile its configuration manually.
 Discovered launchers are never executed to establish ownership.
 
-**Review installation** lists a confirmed stale-registration repair and managed-skill
-transfer with its private backup directory. Only **Install now** publishes them. The
-transaction retains the full original config and skill (including baseline/additions), uses
+Review lists a confirmed stale-registration repair and managed-skill transfer with its
+private backup directory. Confirm the reviewed installation, repair or settings change
+to publish it. The transaction retains the full original config and skill (including baseline/additions), uses
 the existing three-way merge/conflict refusal, and rechecks config/whole-skill identities
 and source absence before activation. Later edits or a reappearing source require a new
 review. Interrupted publication restores the old config and skill owner together; unrelated
@@ -149,8 +216,8 @@ settings, environment values, registrations and artwork stay preserved.
 
 MCP startup waits up to two seconds for a brief installation-lock conflict, then reports
 a retryable error if it is still busy; update commands retain immediate lock refusal.
-Updates serialize under an installation lock and download only from the fixed GitHub
-repository through bounded HTTPS and approved redirect hosts. Lengths/SHA-256, archive
+Updates serialize local publication under an installation lock. Downloads use the
+fixed GitHub repository through bounded HTTPS and approved redirect hosts. Lengths/SHA-256, archive
 paths/links/entry/decompression limits, identities, target and interface compatibility are
 checked before selection. Checksums from the same release detect corruption; they are not
 independent publisher authentication. Downloaded setup scripts are never executed.
@@ -172,10 +239,37 @@ backups are retained; automatic cleanup is deferred. Source/configuration/drawin
 Inkscape processes are preserved.
 
 `inkscape-mcp disconnect --client codex` (or `claude`) removes an owned binding without
-requiring runtime helpers. `inkscape-mcp uninstall` disconnects recorded owned clients and
-archives the permanent installation and owned skills beside it. It preserves drawings,
-other bindings and the original source installation. Recovery needs the permanent launcher;
-if it is damaged, restore that executable manually from a matching verified launcher asset.
+requiring runtime helpers.
+
+### Remove a connection
+
+Close MCP connections in your AI clients. You can leave Inkscape open. Choose
+**Versions and history** → **Uninstall…**. Review the affected client settings,
+skills and private backup location. You can also move the running Manager in
+`~/Applications` to the Trash. Cancelling the review leaves the installation alone.
+
+With the v0.1.13 launcher, `inkscape-mcp uninstall --json` only previews removal.
+Check `installation`, `clients`, `client_paths`, `skills`, `archive` and the preserved
+items. When `can_apply` is true, `inkscape-mcp uninstall --preparation ID` accepts
+the exact `review_id`. Use the same installation directory and client profile for
+both calls. Earlier launchers can act on the first call. Check the launcher version first.
+
+Manager records connected client configuration paths independently of the last settings
+save. If you connected another Codex profile, select that same `CODEX_HOME` and use
+`inkscape-mcp disconnect --client codex` there before removing the installation
+from the remaining profile. A recorded path outside the active profile can stop
+removal. Manager never uses it to edit another profile. Skills in previously
+disconnected profiles remain in place.
+
+Removal moves the installation and unchanged managed skills to a private sibling
+directory and saves the previous client configurations there. Keep this backup private.
+Drawings, unrelated bindings, customized skills and source checkouts stay in place.
+A fresh install leaves a preserved skill alone even at the same installation path.
+Unrecognized files in the installation block removal. A migrated Manager must match
+the verified copy in a retained Runtime. A damaged launcher must be repaired first.
+If removal was interrupted, reopen the installed Manager and choose
+**Restore connection…**. A review with `recovery_required` offers only to restore
+the interrupted connection. A subsequent removal needs a new review.
 
 ## Asset production and publication
 

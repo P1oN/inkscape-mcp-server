@@ -9,6 +9,25 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+fn migrate_profiles(root: &Path, repo: &Path, launcher: &Path) -> Result<()> {
+    // The launcher acquires update.lock during startup. Reacquire the lock
+    // after its probe, before recording or changing any client registrations.
+    let expected = super::installer::optional(launcher)?.ok_or("missing launcher")?;
+    crate::client_management::probe(
+        &mut std::process::Command::new(launcher),
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| e.to_string())?;
+    let _lock = Lock::acquire(root)?;
+    if super::installer::optional(launcher)? != Some(expected) {
+        return Err("Launcher changed during migration. Review the installation again.".into());
+    }
+    crate::client_management::migrate_bindings(repo, launcher, |config| {
+        super::client_profiles::remember(root, std::iter::once(config))
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
     if !matches!(channel, "stable" | "prerelease") {
         return Err("invalid channel".into());
@@ -30,7 +49,7 @@ pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
         probe(root, &selected.current, &settings)?;
         let launcher = root.join("bin/inkscape-mcp-launcher");
         drop(lock);
-        crate::client_management::migrate_bindings(repo, &launcher).map_err(|e| e.to_string())?;
+        migrate_profiles(root, repo, &launcher)?;
         let mut result = installation_report(root, &selected);
         result["client_reconnect_required"] = json!(true);
         return Ok(result);
@@ -161,7 +180,7 @@ pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
     write_json(&root.join("settings.json"), &settings)?;
     write_json(&root.join("active.json"), &selector)?;
     drop(lock);
-    crate::client_management::migrate_bindings(repo,&target).map_err(|e|format!("installation staged; client migration failed: {e}; retry binding migration with the client manager"))?;
+    migrate_profiles(root,repo,&target).map_err(|e|format!("installation staged; client migration failed: {e}; retry binding migration with the client manager"))?;
     let mut result = installation_report(root, &selector);
     result["launcher_path"] = json!(target);
     result["cli_path"] = json!(entry);
@@ -175,16 +194,162 @@ pub enum Component {
     Runtime,
     Both,
 }
-fn newer_release(candidate: &str, baseline: &str) -> bool {
-    match (
-        semver::Version::parse(candidate.trim_start_matches('v')),
-        semver::Version::parse(baseline.trim_start_matches('v')),
-    ) {
-        // A previous component-only update may already have selected this tag.
-        // Remaining component identities must still be eligible for completion.
-        (Ok(candidate), Ok(baseline)) => candidate >= baseline,
-        _ => true,
+// Published instruction assets normally carry a commit SHA. Also support
+// independently versioned text bundles without ordering arbitrary labels.
+fn text_release<'a>(instructions: &'a InstructionManifest, distribution: &'a str) -> &'a str {
+    if download::distribution_version(&instructions.version).is_some() {
+        &instructions.version
+    } else {
+        distribution
     }
+}
+
+enum ComponentChoice {
+    Keep(String),
+    Replace(String),
+    Manual,
+}
+
+impl ComponentChoice {
+    fn changes(&self) -> bool {
+        matches!(self, Self::Replace(_))
+    }
+
+    fn plan(&self, from: &str, target: &str) -> Value {
+        let reason = match self {
+            Self::Keep(reason) | Self::Replace(reason) => reason.as_str(),
+            Self::Manual => "Local build. Select a version with --release to replace it.",
+        };
+        let mut row = json!({
+            "from":from, "to":if self.changes() { target } else { from },
+            "changes":self.changes(), "reason":reason
+        });
+        if matches!(self, Self::Manual) {
+            row["manual_update"] = json!(true);
+        }
+        row
+    }
+
+    fn instruction_plan(&self, from: &InstructionManifest, target: &InstructionManifest) -> Value {
+        let mut row = self.plan(&from.version, &target.version);
+        row["from_content"] = json!(from.content_id);
+        row["to_content"] = json!(if self.changes() {
+            &target.content_id
+        } else {
+            &from.content_id
+        });
+        row
+    }
+}
+
+fn choose_component(
+    requested: bool,
+    differs: bool,
+    installed: Option<&str>,
+    candidate: &str,
+    explicit: bool,
+) -> ComponentChoice {
+    use ComponentChoice::{Keep, Manual, Replace};
+    if !requested {
+        return Keep("Not selected".into());
+    }
+    if !differs {
+        return Keep("Already installed".into());
+    }
+    // A signed local candidate may come from a revision ahead of every release.
+    // Only an explicitly selected release may replace it, even in a mixed pair.
+    if installed == Some("local-candidate") {
+        return if explicit {
+            Replace("Explicit replacement of a local build".into())
+        } else {
+            Manual
+        };
+    }
+    // Older signed Managers recorded only "bundled". This is a published
+    // build of unknown age, unlike an explicitly local development checkout.
+    let Some(installed) = installed.filter(|tag| *tag != "bundled") else {
+        return if explicit {
+            Replace("Explicit replacement of an unknown installed release".into())
+        } else {
+            Keep(
+                "Installed release unknown. To replace it, select a version with --release.".into(),
+            )
+        };
+    };
+    if let Some(baseline) = download::distribution_version(installed) {
+        let Some(target) = download::distribution_version(candidate) else {
+            let reason = format!("Cannot compare {candidate} with installed {installed}");
+            return if explicit {
+                Replace(reason)
+            } else {
+                Keep(reason)
+            };
+        };
+        if target < baseline {
+            return if explicit {
+                Replace(format!(
+                    "Explicit downgrade from {installed} to {candidate}"
+                ))
+            } else {
+                Keep(format!("Installed {installed} is newer than {candidate}"))
+            };
+        }
+    }
+    // Unpublished builds and unfinished updates of the same tag can differ.
+    Replace("Update available".into())
+}
+
+fn component_plan(
+    current: &Pair,
+    instructions_from: Option<&str>,
+    manifest: &ReleaseManifest,
+    component: Component,
+    channel: &str,
+    explicit: bool,
+) -> Result<(Pair, Value)> {
+    let runtime = choose_component(
+        !matches!(component, Component::Instructions),
+        manifest.runtime.build_id != current.runtime.build_id,
+        Some(&current.runtime.distribution_tag),
+        &manifest.runtime.distribution_tag,
+        explicit,
+    );
+    let instructions = choose_component(
+        !matches!(component, Component::Runtime),
+        manifest.instructions.content_id != current.instructions.content_id,
+        instructions_from,
+        text_release(&manifest.instructions, &manifest.tag),
+        explicit,
+    );
+    let mut pair = current.clone();
+    if runtime.changes() {
+        pair.runtime = manifest.runtime.clone();
+    }
+    if instructions.changes() {
+        pair.instructions = manifest.instructions.clone();
+    }
+    if pair.runtime.text_interface != pair.instructions.text_interface {
+        return Err("selected runtime and instructions are incompatible; request a compatible combined update".into());
+    }
+    if runtime.changes() || instructions.changes() {
+        pair.tag = manifest.tag.clone();
+    }
+    let plan = json!({
+        "channel":channel, "release":manifest.tag,
+        "runtime":runtime.plan(&current.runtime.build_id, &manifest.runtime.build_id),
+        "instructions":instructions.instruction_plan(&current.instructions, &manifest.instructions),
+    });
+    Ok((pair, plan))
+}
+
+fn pending_transaction(root: &Path) -> bool {
+    [
+        "installation-journal.json",
+        "transaction.json",
+        "manager-journal.json",
+    ]
+    .iter()
+    .any(|name| root.join(name).exists() || root.join(name).is_symlink())
 }
 /// Startup discovery has no write lock, recovery or settings dependency on a fresh
 /// profile. The Manager supplies its sealed offline component metadata.
@@ -206,7 +371,7 @@ pub fn check_bundled(
             os_major,
         );
     }
-    if root.join("installation-journal.json").exists() || root.join("transaction.json").exists() {
+    if pending_transaction(root) {
         return Err("Recover the interrupted installation before checking updates.".into());
     }
     let metadata: Value = super::storage::json(&bundle.join("offline-components.json"))?;
@@ -215,25 +380,45 @@ pub fn check_bundled(
         .filter(|v| identifier(v))
         .ok_or("bundled runtime identity is missing")?;
     let text = instructions::Instructions::load(&bundle.join("instructions"))?;
+    let baseline = metadata["distribution"].as_str().unwrap_or("development");
+    let runtime_release = match metadata.get("runtime_distribution") {
+        Some(tag) => tag
+            .as_str()
+            .filter(|tag| identifier(tag))
+            .ok_or("invalid bundled runtime distribution")?,
+        None => baseline,
+    };
     let manifest = download::discover_compatible(transport, channel, None, os_major)?;
-    let changed = newer_release(
-        &manifest.tag,
-        metadata["distribution"].as_str().unwrap_or("development"),
-    ) && (manifest.runtime.build_id != runtime
-        || manifest.instructions.content_id != text.manifest.content_id);
-    if [
-        "active.json",
-        "installation-journal.json",
-        "transaction.json",
-    ]
-    .iter()
-    .any(|name| root.join(name).exists() || root.join(name).is_symlink())
+    let runtime_choice = choose_component(
+        true,
+        manifest.runtime.build_id != runtime,
+        Some(runtime_release),
+        &manifest.runtime.distribution_tag,
+        false,
+    );
+    let text_choice = choose_component(
+        true,
+        manifest.instructions.content_id != text.manifest.content_id,
+        Some(text_release(&text.manifest, baseline)),
+        text_release(&manifest.instructions, &manifest.tag),
+        false,
+    );
+    if root.join("active.json").exists()
+        || root.join("active.json").is_symlink()
+        || pending_transaction(root)
     {
         return Err("installation changed during release discovery; check again".into());
     }
-    Ok(
-        json!({"baseline":"bundled","update_available":changed,"available":{"distribution":manifest.tag,"runtime_build":manifest.runtime.build_id,"instructions_version":manifest.instructions.version},"client_reconnect_required":false,"skill_reload_required":false}),
-    )
+    Ok(json!({
+        "baseline":"bundled", "update_available":runtime_choice.changes() || text_choice.changes(),
+        "available":{"distribution":manifest.tag,"runtime_build":manifest.runtime.build_id,"instructions_version":manifest.instructions.version},
+        "plan":{
+            "release":manifest.tag,"channel":channel,
+            "runtime":runtime_choice.plan(runtime, &manifest.runtime.build_id),
+            "instructions":text_choice.instruction_plan(&text.manifest, &manifest.instructions),
+        },
+        "client_reconnect_required":false,"skill_reload_required":false
+    }))
 }
 pub fn update(
     root: &Path,
@@ -259,13 +444,9 @@ pub fn update_reviewed(
     os_major: u32,
     review: Option<&str>,
 ) -> Result<Value> {
-    if [
-        "active.json",
-        "installation-journal.json",
-        "transaction.json",
-    ]
-    .iter()
-    .all(|name| !root.join(name).exists() && !root.join(name).is_symlink())
+    if !root.join("active.json").exists()
+        && !root.join("active.json").is_symlink()
+        && !pending_transaction(root)
     {
         return Err("No MCP runtime is installed in the selected folder. Choose Install first, or select an existing MCP installation. The Codex settings folder is not an MCP installation.".into());
     }
@@ -284,70 +465,131 @@ pub fn update_reviewed(
     }
     let before = selector(root)?;
     let channel = channel.unwrap_or(&before.channel);
+    #[derive(serde::Serialize, PartialEq)]
+    struct Observations {
+        bootstrap: Option<FileIdentity>,
+        binaries: [Option<FileIdentity>; 2],
+        launchable: bool,
+        manager: Option<FileIdentity>,
+        instructions: Option<String>,
+    }
+    let observations = || -> Result<_> {
+        let [launcher, alias] = BOOTSTRAP_BINARIES;
+        Ok(Observations {
+            bootstrap: super::installer::optional(&root.join("bootstrap.json"))?,
+            binaries: [
+                super::installer::optional(&root.join(launcher))?,
+                super::installer::optional(&root.join(alias))?,
+            ],
+            launchable: bootstrap_executable(root),
+            manager: super::installer::optional(&root.join("manager-last.json"))?,
+            instructions: match component {
+                Component::Runtime => None,
+                _ => transaction::instruction_release(root, &before),
+            },
+        })
+    };
+    let observed = observations()?;
+    // Older installations have no bootstrap.json. Still bind both executable
+    // files to the review, and use discovery's full validation when recorded.
+    if !check
+        && (!observed.launchable
+            || observed.bootstrap.is_some()
+                && installation_report(root, &before)["bootstrap_damaged"] == true)
+    {
+        return Err("Repair the installed launcher before updating components.".into());
+    }
+    // Discovery and downloads may take minutes. Keep the old selection usable
+    // until verified bytes are ready and the complete baseline is checked again.
+    drop(lock);
     let manifest = download::discover_compatible(transport, channel, version, os_major)?;
-    let mut pair = before.current.clone();
-    match component {
-        Component::Instructions => {
-            if pair.runtime.text_interface != manifest.instructions.text_interface {
-                return Err(
-                    "current runtime cannot load available instructions; request a combined update"
-                        .into(),
-                );
-            }
-            pair.instructions = manifest.instructions.clone();
-        }
-        Component::Runtime => {
-            if pair.instructions.text_interface != manifest.runtime.text_interface {
-                return Err("current instructions cannot run with available runtime; request a combined update".into());
-            }
-            pair.runtime = manifest.runtime.clone();
-        }
-        Component::Both => {
-            pair.runtime = manifest.runtime.clone();
-            pair.instructions = manifest.instructions.clone();
-        }
-    }
-    if pair.instructions.content_id == before.current.instructions.content_id {
-        pair.instructions = before.current.instructions.clone();
-    }
-    pair.tag = manifest.tag.clone();
-    let changed = (version.is_some() || newer_release(&manifest.tag, &before.current.tag))
-        && (pair.runtime.build_id != before.current.runtime.build_id
-            || pair.instructions.content_id != before.current.instructions.content_id);
-    let mut result = installation_report(root, &before);
-    result["available"] = json!({"distribution":manifest.tag,"runtime_build":manifest.runtime.build_id,"runtime_revision":manifest.runtime.source_revision,"instructions_version":manifest.instructions.version,"instructions_content":manifest.instructions.content_id});
-    result["update_available"] = json!(changed);
-    result["client_reconnect_required"] = json!(false);
-    result["skill_reload_required"] = json!(false);
-    result["plan"] = json!({"runtime":{"from":before.current.runtime.build_id,"to":pair.runtime.build_id,"changes":pair.runtime.build_id != before.current.runtime.build_id},"instructions":{"from":before.current.instructions.version,"to":pair.instructions.version,"changes":pair.instructions.content_id != before.current.instructions.content_id},"channel":channel,"release":manifest.tag});
-    let review_id = FileIdentity::of(
-            &serde_json::to_vec(&json!({"before":before,"settings":settings,"plan":result["plan"],"target":pair,"manifest":manifest}))
+    let reviewed_plan = |explicit| -> Result<_> {
+        let (pair, plan) = component_plan(
+            &before.current,
+            observed.instructions.as_deref(),
+            &manifest,
+            component,
+            channel,
+            explicit,
+        )?;
+        let review_id = FileIdentity::of(
+            &serde_json::to_vec(&json!({
+                "before":before, "settings":settings, "plan":plan,
+                "target":pair, "manifest":manifest, "observed":observed,
+            }))
             .map_err(|e| e.to_string())?,
-    )
-    .sha256;
-    result["review_id"] = json!(review_id);
-    if review.is_some_and(|expected| expected != review_id) {
-        return Err("The reviewed update changed. Check and review again before applying.".into());
-    }
-    if check {
-        if selector(root)? != before
-            || serde_json::to_value(super::storage::json::<Settings>(
-                &root.join("settings.json"),
-            )?)
-            .map_err(|e| e.to_string())?
-                != serde_json::to_value(&settings).map_err(|e| e.to_string())?
-            || root.join("installation-journal.json").exists()
-            || root.join("transaction.json").exists()
-        {
-            return Err("installation changed during release discovery; check again".into());
+        )
+        .sha256;
+        Ok((pair, plan, review_id))
+    };
+    // AppKit pins an automatic review with --release. The pin alone must never
+    // authorize a downgrade. An explicit CLI review must match its own plan.
+    let mut request = reviewed_plan(version.is_some() && review.is_none())?;
+    if let Some(expected) = review {
+        if request.2 != expected && version.is_some() {
+            request = reviewed_plan(true)?;
         }
-        return Ok(result);
+        if request.2 != expected {
+            return Err(
+                "The reviewed update changed. Check and review again before applying.".into(),
+            );
+        }
     }
-    let _lock = lock;
-    if selector(root)? != before {
-        return Err("installation changed during release discovery; retry".into());
+    let (pair, plan, review_id) = request;
+    let changed = pair != before.current;
+    let text_bytes = if !check && pair.instructions != before.current.instructions {
+        eprintln!(
+            "Downloading and validating instruction bundle {}…",
+            pair.instructions.version
+        );
+        Some(download::asset(
+            transport,
+            &manifest.tag,
+            &manifest.instruction_asset,
+        )?)
+    } else {
+        None
+    };
+    let runtime_bytes = if !check && pair.runtime != before.current.runtime {
+        eprintln!(
+            "Downloading and validating runtime {}…",
+            pair.runtime.build_id
+        );
+        Some(download::asset(
+            transport,
+            &pair.runtime.distribution_tag,
+            &pair.runtime.asset,
+        )?)
+    } else {
+        None
+    };
+
+    let _lock = if check {
+        None
+    } else {
+        Some(Lock::acquire(root)?)
+    };
+    if pending_transaction(root)
+        || selector(root)? != before
+        || super::storage::json::<Settings>(&root.join("settings.json"))? != settings
+        || observations()? != observed
+    {
+        return Err(
+            "installation changed during release discovery or download; check again".into(),
+        );
     }
-    if !changed {
+    settings.validate()?;
+    if check || !changed {
+        let mut result = installation_report(root, &before);
+        result["available"] = json!({"distribution":manifest.tag,"runtime_build":manifest.runtime.build_id,"runtime_revision":manifest.runtime.source_revision,"instructions_version":manifest.instructions.version,"instructions_content":manifest.instructions.content_id});
+        result["update_available"] = json!(changed);
+        result["client_reconnect_required"] = json!(false);
+        result["skill_reload_required"] = json!(false);
+        result["plan"] = plan;
+        result["review_id"] = json!(review_id);
+        if check {
+            return Ok(result);
+        }
         if channel != before.channel {
             let mut selected = before.clone();
             selected.channel = channel.into();
@@ -363,14 +605,10 @@ pub fn update_reviewed(
         .tempdir_in(root.join("staging"))
         .map_err(|e| e.to_string())?;
     let stage = temporary.path();
-    if pair.instructions != before.current.instructions {
-        eprintln!(
-            "Downloading and validating instruction bundle {}…",
-            pair.instructions.version
-        );
-        let bytes = download::asset(transport, &manifest.tag, &manifest.instruction_asset)?;
+    if let Some(bytes) = text_bytes {
         let archive = stage.join("instructions.tar.gz");
         write(&archive, &bytes)?;
+        drop(bytes);
         super::archive::extract(&archive, stage, Path::new("inkscape-mcp-instructions"))
             .map_err(|e| e.to_string())?;
         stage_instructions(
@@ -379,21 +617,17 @@ pub fn update_reviewed(
             &pair.instructions,
         )?;
     }
-    if pair.runtime.build_id != before.current.runtime.build_id {
-        eprintln!(
-            "Downloading and validating runtime {}…",
-            pair.runtime.build_id
-        );
-        let bytes = download::asset(
-            transport,
-            &pair.runtime.distribution_tag,
-            &pair.runtime.asset,
-        )?;
+    if let Some(bytes) = runtime_bytes {
         let archive = stage.join("runtime.tar.gz");
         write(&archive, &bytes)?;
+        drop(bytes);
         super::archive::extract(&archive, stage, Path::new("inkscape-mcp-macos-arm64"))
             .map_err(|e| e.to_string())?;
         stage_runtime(root, &stage.join("inkscape-mcp-macos-arm64"), &pair.runtime)?;
+    } else {
+        // A separately installed Manager may be using this retained runtime for
+        // the first time. Its own receipt is required before doctor can run.
+        authorize_candidate(root, &pair)?;
     }
     eprintln!("Checking candidate STDIO/workspace and preparing skill merges…");
     let after = Selector {
@@ -405,7 +639,8 @@ pub fn update_reviewed(
     doctor(root, &after.current, &settings)?;
     let activation = transaction::activate(root, before, after.clone(), &settings, None)?;
     let changed = activation.changed;
-    result = installation_report(root, &after);
+    let mut result = installation_report(root, &after);
+    result["plan"] = plan;
     result["changed"] = json!(changed);
     result["client_reconnect_required"] = json!(changed);
     result["skill_reload_required"] = json!(activation.skills_changed);
@@ -418,10 +653,43 @@ mod tests {
     use super::*;
     #[test]
     fn release_order_handles_numeric_versions_and_prereleases() {
+        let newer_release = |candidate, baseline| {
+            choose_component(true, true, Some(baseline), candidate, false).changes()
+        };
         assert!(newer_release("v0.1.10", "v0.1.9"));
         assert!(!newer_release("v0.1.7", "v0.1.8"));
         assert!(!newer_release("v1.0.0-beta.1", "v1.0.0"));
         assert!(newer_release("v1.0.0", "v1.0.0-beta.1"));
         assert!(newer_release("v1.0.0", "v1.0.0"));
+        assert!(!choose_component(true, true, None, "v1.1.1", false).changes());
+    }
+
+    #[test]
+    fn local_candidate_needs_a_manual_release_only_when_selected_and_different() {
+        let candidate = "v0.1.12";
+        let local = Some("local-candidate");
+        let choice = choose_component(true, true, local, candidate, false);
+        assert!(matches!(choice, ComponentChoice::Manual));
+        assert!(choose_component(true, true, local, candidate, true).changes());
+        for (requested, differs) in [(false, true), (true, false)] {
+            for explicit in [false, true] {
+                assert!(matches!(
+                    choose_component(requested, differs, local, candidate, explicit),
+                    ComponentChoice::Keep(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_bundled_release_needs_explicit_selection_when_identifiers_change() {
+        let candidate = "v1.1.0";
+        let choice = choose_component(true, true, Some("bundled"), candidate, false);
+        assert!(matches!(choice, ComponentChoice::Keep(reason) if reason.contains("--release")));
+        assert!(choose_component(true, true, Some("bundled"), candidate, true).changes());
+        assert!(!choose_component(true, false, Some("bundled"), candidate, true).changes());
+        for origin in ["local", "development"] {
+            assert!(choose_component(true, true, Some(origin), candidate, false).changes());
+        }
     }
 }

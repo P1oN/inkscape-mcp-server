@@ -78,8 +78,6 @@ pub fn build(root: &Path, destination: &Path) -> Result<()> {
     let result: Result<()> = (|| {
         mount(&writable, &point, false)?;
         // Only mutate the private image, preserving the caller's root for retries.
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/Applications", point.join("Applications"))?;
         output(Command::new(&helper).arg("write").arg(&point))?;
         output(Command::new(&helper).arg("verify").arg(&point))?;
         Ok(())
@@ -134,15 +132,28 @@ mod tests {
         let resources = root.join("Inkscape MCP Manager.app/Contents/Resources");
         fs::create_dir_all(&resources).unwrap();
         fs::write(resources.join("installer-background.tiff"), BACKGROUND).unwrap();
+        let image = temp.path().join("Manager.dmg");
+        for name in ["Applications", "Other.app"] {
+            let extra = root.join(name);
+            fs::create_dir(&extra).unwrap();
+            let error = build(&root, &image).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unexpected second installer item"),
+                "{error}"
+            );
+            assert!(!image.exists());
+            fs::remove_dir(extra).unwrap();
+        }
         // Conversion fails after layout creation when its parent does not exist.
-        // Retrying the same input must not encounter a leftover Applications link.
+        // Retrying the same input must not encounter leftover Finder metadata.
         let failed_image = temp.path().join("missing/Manager.dmg");
         assert!(build(&root, &failed_image).is_err());
         assert!(!failed_image.exists());
-        assert!(!root.join("Applications").is_symlink());
-        let image = temp.path().join("Manager.dmg");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         build(&root, &image).unwrap();
-        assert!(!root.join("Applications").is_symlink());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         assert_eq!(
             fs::read(resources.join("installer-background.tiff")).unwrap(),
             BACKGROUND

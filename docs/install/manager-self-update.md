@@ -1,10 +1,34 @@
 # Reviewed Manager updates
 
-**Settings & versions** shows each component's version/source separately from its
-short build/content ID. Open **Build IDs & paths** for selectable complete values,
-app/installation/Inkscape paths and bundled-helper signing status. **Copy** copies
-a field's full value; **Copy all details** copies the complete displayed inventory.
-The sheet supports scrolling and Escape / Done returns to Settings.
+For an existing, healthy connection, Manager opens **Software updates**. Choose
+**Done** to reach your connection settings. From there, **Software updates…**
+returns to the status screen. First installation and recovery keep their own
+steps. A successful check shows **Updates available** or **You’re up to date**.
+A failed or incomplete check never counts as confirmation that everything is current.
+
+The update window starts at 680 × 600 points plus the native title bar. A private
+`local-candidate` build has no release number to compare. It skips the Manager
+lookup and still checks the installed connection. **Your connection is up to date**
+refers to that connection only. **Versions and history** identifies the manual
+Manager update and shows the running app's path. A network error while checking
+components still offers **Try again**.
+
+Choose **Review updates…** to see a plan. If both the connection and Manager
+have updates, choose which one to review first. Each change needs confirmation.
+**Check for updates when Manager opens** is on by default. Turn it off for
+manual checks. **Check now**, **Check again** and an explicit channel change
+still work. No background agent is installed.
+
+**Versions and history** shows Manager and connection versions, saved changes
+and links to release notes on GitHub. **Show all components** expands the
+installed and available versions. **Uninstall…** opens a
+[removal review](independent-updates.md#remove-a-connection).
+**Restore previous version…** asks before restoring earlier versions,
+which can include client settings and managed skills. **Build IDs & paths**
+opens selectable complete values and the helper signing status. **Copy** copies
+a field's full value. **Copy all details** copies the displayed inventory.
+**Check connection…** runs [local diagnostics](troubleshooting.md) on the saved
+installation. It does not verify whether a client has a running MCP session.
 
 Current sources implement Issue [#63](https://github.com/P1oN/inkscape-mcp-server/issues/63).
 The feature becomes available in a separately authorized signed distribution; historical
@@ -19,12 +43,23 @@ to upgrade that launcher. Fresh, prepared-only and damaged MCP roots do not need
 The channel remains the user's stable/prerelease choice; opening Manager never installs an
 online update. MCP startup/reconnect stays offline and never opens Manager or Inkscape.
 
+Discovery orders eligible immutable releases by semantic version across up to ten pages
+of 100 releases. It skips tags at or below the installed Manager version before downloading
+manifests. It verifies each remaining candidate in descending order until it finds a
+compatible change to the Manager or its helper. A candidate must support the known
+settings and selector formats, current components and any saved rollback pair. These
+checks run again under the installation lock before publication. Invalid release
+metadata stops the check.
+
 Choose **Review Manager update…** to download and verify the candidate. Review lists the
 installed and target Manager/bootstrap identities, exact destination, changed bootstrap files
 and hashes, publisher, and restart requirement. Only **Update Manager and restart** authorizes
-publication. Cancelling keeps the verified stage and leaves installed files unchanged. Settings immediately
-restores the Review action; another review runs preparation again before asking for consent.
-Settings & versions lists Manager, runtime, instruction content and permanent launcher
+publication. Cancelling discards the matching verified staged app and leaves installed files
+unchanged. A changed or in-use stage is preserved with a warning. You can discard
+a pending copy after ejecting the original disk image or replacing the installed
+Manager. An interrupted discard can resume after verifying the remaining files.
+Another review runs preparation again before asking for consent.
+Versions and history lists Manager, runtime, instruction content and permanent launcher
 separately. Full paths, revisions and hashes are available in **View exact file changes**,
 a scrollable view separate from the main confirmation. Preparation, handoff, permissions,
 recovery and completion each have readable dedicated views. **Back to settings** only

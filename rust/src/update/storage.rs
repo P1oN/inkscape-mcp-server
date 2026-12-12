@@ -69,9 +69,23 @@ impl Lock {
         Self::acquire_wait(root, Duration::ZERO)
     }
     pub fn acquire_wait(root: &Path, timeout: Duration) -> Result<Self> {
+        let lock = Self::for_removal(root, timeout)?;
+        // Even staging an unrelated operation changes the reviewed inventory.
+        if super::uninstall::interrupted(root)? {
+            return Err("Removal was interrupted. Open the installed Manager and choose Restore connection before continuing.".into());
+        }
+        Ok(lock)
+    }
+    pub(super) fn for_removal(root: &Path, timeout: Duration) -> Result<Self> {
         guarded(root)?;
         let path = root.join("update.lock");
         Self::at(&path, timeout)
+    }
+    // Keep a Manager download and removal of the same installation mutually
+    // exclusive while the ordinary launch lock is free for offline clients.
+    pub(super) fn staging(root: &Path) -> Result<Self> {
+        guarded(root)?;
+        Self::manager(root)
     }
     pub(super) fn manager(parent: &Path) -> Result<Self> {
         super::manager_app::destination_parent(parent)?;

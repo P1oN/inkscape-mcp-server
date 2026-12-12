@@ -28,7 +28,7 @@ pub struct Selector {
     pub previous: Option<Pair>,
     pub channel: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub legacy_skill_owner: PathBuf,
@@ -141,17 +141,7 @@ fn validate_pair_with_signer(root: &Path, pair: &Pair, verify_signer: bool) -> R
     verify_runtime_inventory(&path, r, verify_signer)?;
     if !verify_signer && crate::runtime_layout::library(&path).ends_with("Contents/Resources") {
         let expected = verification_identity(&path, r)?;
-        let stored: RuntimeVerification = json(&verification_path(root, r, &expected.actor))
-            .map_err(|_| {
-                "runtime signer verification is unavailable; prepare the installation again"
-                    .to_string()
-            })?;
-        if stored != expected {
-            return Err(
-                "runtime signer verification identity differs; prepare the installation again"
-                    .into(),
-            );
-        }
+        verify_receipt(root, r, &expected)?;
     }
     Ok(())
 }
@@ -169,6 +159,14 @@ fn verify_runtime_inventory(
     if actual != expected {
         return Err("runtime file inventory/checksums differ".into());
     }
+    verify_runtime_contents(path, runtime, verify_signer)
+}
+
+pub(super) fn verify_runtime_contents(
+    path: &Path,
+    runtime: &RuntimeManifest,
+    verify_signer: bool,
+) -> Result<()> {
     let library = crate::runtime_layout::library(path);
     let metadata: Value = json(&library.join("package.json"))?;
     if library.ends_with("Contents/Resources") {
@@ -242,8 +240,16 @@ fn verify_bundle_signer(path: &Path, metadata: &Value) -> Result<()> {
     Ok(())
 }
 pub fn command(root: &Path, pair: &Pair, settings: &Settings) -> Result<Command> {
+    checked_command(root, pair, settings, false)
+}
+fn checked_command(
+    root: &Path,
+    pair: &Pair,
+    settings: &Settings,
+    verify_signer: bool,
+) -> Result<Command> {
     settings.validate()?;
-    validate_pair_with_signer(root, pair, false)?;
+    validate_pair_with_signer(root, pair, verify_signer)?;
     let mut command = Command::new(crate::runtime_layout::binary(
         &crate::runtime_layout::library(&runtime_path(root, pair)?),
         "inkscape-mcp",
@@ -254,7 +260,7 @@ pub fn command(root: &Path, pair: &Pair, settings: &Settings) -> Result<Command>
     );
     Ok(command)
 }
-pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+pub(super) fn authorize_candidate(root: &Path, pair: &Pair) -> Result<()> {
     // Activation/acceptance may be performed by a different signed helper. Verify
     // it here, outside normal startup, before issuing a receipt for its own bytes.
     let path = runtime_path(root, pair)?;
@@ -262,7 +268,21 @@ pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
         validate_pair(root, pair)?;
         record_runtime_verification(root, &path, &pair.runtime)?;
     }
-    let mut version = command(root, pair, settings)?;
+    Ok(())
+}
+pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+    authorize_candidate(root, pair)?;
+    probe_with(pair, || command(root, pair, settings))
+}
+// Reviewing a missing launcher receipt must not issue it. Each invocation
+// instead verifies the entire selected pair, including its signing team.
+pub(super) fn review_runtime(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+    let checked = || checked_command(root, pair, settings, true);
+    probe_with(pair, checked)?;
+    doctor_with(checked()?)
+}
+fn probe_with(pair: &Pair, checked: impl Fn() -> Result<Command>) -> Result<()> {
+    let mut version = checked()?;
     version.arg("--version");
     let identity: Value = serde_json::from_slice(
         &crate::client_management::bounded_output(&mut version, 8192).map_err(|e| e.to_string())?,
@@ -273,12 +293,14 @@ pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
     {
         return Err("candidate executable identity differs from manifest".into());
     }
-    crate::client_management::probe(&mut command(root, pair, settings)?, Duration::from_secs(30))
+    crate::client_management::probe(&mut checked()?, Duration::from_secs(30))
         .map_err(|e| format!("candidate STDIO/workspace check failed: {e}"))?;
     Ok(())
 }
 pub fn doctor(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
-    let mut candidate = command(root, pair, settings)?;
+    doctor_with(command(root, pair, settings)?)
+}
+fn doctor_with(mut candidate: Command) -> Result<()> {
     candidate.arg("--doctor");
     let bytes =
         crate::client_management::bounded_output(&mut candidate, 128 * 1024).map_err(|e| {
@@ -329,6 +351,16 @@ pub fn bootstrap_identity(bytes: &[u8]) -> BootstrapIdentity {
         executable: FileIdentity::of(bytes),
     }
 }
+pub(super) const BOOTSTRAP_BINARIES: [&str; 2] = ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"];
+
+pub(super) fn bootstrap_executable(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    BOOTSTRAP_BINARIES.iter().all(|name| {
+        fs::symlink_metadata(root.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o100 != 0)
+    })
+}
+
 /// Discovery reports saved bootstrap identity only after matching its actual bytes.
 /// Never execute an old launcher merely to learn its version.
 pub fn installation_report(root: &Path, active: &Selector) -> Value {
@@ -336,6 +368,10 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
     result["installer_build"] = result["launcher_build"].clone();
     result["launcher_build"] = Value::Null;
     result["launcher_revision"] = Value::Null;
+    if !bootstrap_executable(root) {
+        result["bootstrap_damaged"] = json!(true);
+        return result;
+    }
     let identity = root.join("bootstrap.json");
     if identity.exists() || identity.is_symlink() {
         let verified = (|| -> Result<BootstrapIdentity> {
@@ -351,7 +387,7 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
             {
                 return Err("invalid bootstrap identity".into());
             }
-            for name in ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"] {
+            for name in BOOTSTRAP_BINARIES {
                 if FileIdentity::of(&read(&root.join(name), saved.executable.bytes)?)
                     != saved.executable
                 {
@@ -367,10 +403,6 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
             }
             Err(_) => result["bootstrap_damaged"] = json!(true),
         }
-    } else if !root.join("bin/inkscape-mcp-launcher").is_file()
-        || !root.join("bin/inkscape-mcp").is_file()
-    {
-        result["bootstrap_damaged"] = json!(true);
     }
     result
 }
@@ -430,6 +462,58 @@ fn verification_path(root: &Path, runtime: &RuntimeManifest, actor: &FileIdentit
         .join(&runtime.build_id)
         .join(format!("{}.json", actor.sha256))
 }
+fn verify_receipt(
+    root: &Path,
+    runtime: &RuntimeManifest,
+    expected: &RuntimeVerification,
+) -> Result<()> {
+    let stored: RuntimeVerification = json(&verification_path(root, runtime, &expected.actor))
+        .map_err(|_| {
+            "runtime signer verification is unavailable; prepare the installation again".to_string()
+        })?;
+    if stored != *expected {
+        return Err(
+            "runtime signer verification identity differs; prepare the installation again".into(),
+        );
+    }
+    Ok(())
+}
+// Diagnostics may be run by a newer Manager. Check the permanent launcher's
+// existing receipt without authorizing either helper or changing startup.
+pub(super) fn check_launcher_receipt(
+    root: &Path,
+    pair: &Pair,
+    inventory: &FileIdentity,
+) -> Result<()> {
+    let (_, actor) = installed_bootstrap(root)?.ok_or("missing launcher identity")?;
+    let mut expected = verification_identity(&runtime_path(root, pair)?, &pair.runtime)?;
+    if expected.inventory != *inventory {
+        return Err("runtime inventory changed during diagnostics".into());
+    }
+    expected.actor = actor;
+    verify_receipt(root, &pair.runtime, &expected)
+}
+// Only the signed-bundle layout requires receipts. The caller has already
+// verified the selected pair and both permanent launcher copies.
+pub(super) fn pending_launcher_receipt(
+    root: &Path,
+    pair: &Pair,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let runtime = runtime_path(root, pair)?;
+    if !crate::runtime_layout::library(&runtime).ends_with("Contents/Resources") {
+        return Ok(None);
+    }
+    let (_, actor) = installed_bootstrap(root)?.ok_or("missing launcher identity")?;
+    let mut expected = verification_identity(&runtime, &pair.runtime)?;
+    expected.actor = actor;
+    if verify_receipt(root, &pair.runtime, &expected).is_ok() {
+        return Ok(None);
+    }
+    Ok(Some((
+        verification_path(root, &pair.runtime, &expected.actor),
+        serde_json::to_vec_pretty(&expected).map_err(|e| e.to_string())?,
+    )))
+}
 fn installed_bootstrap(root: &Path) -> Result<Option<(PathBuf, FileIdentity)>> {
     let record = root.join("bootstrap.json");
     if !record.exists() && !record.is_symlink() {
@@ -440,7 +524,7 @@ fn installed_bootstrap(root: &Path) -> Result<Option<(PathBuf, FileIdentity)>> {
         return Err("unsupported bootstrap identity".into());
     }
     saved.executable.validate(128 * 1024 * 1024)?;
-    for name in ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"] {
+    for name in BOOTSTRAP_BINARIES {
         if FileIdentity::of(&read(&root.join(name), saved.executable.bytes)?) != saved.executable {
             return Err("bootstrap bytes changed".into());
         }
@@ -674,6 +758,30 @@ mod tests {
         let receipt = verification_path(&root, &runtime, &proof.actor);
         mkdir(receipt.parent().unwrap()).unwrap();
         write_json(&receipt, &proof).unwrap();
+        command(&root, &pair, &settings).unwrap();
+        let inventory = &proof.inventory;
+        // Diagnostics check the installed actor, not the signed Manager that
+        // invoked them. A missing proof must remain missing until a repair.
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
+        let bytes = b"permanent launcher";
+        mkdir(&root.join("bin")).unwrap();
+        for entry in BOOTSTRAP_BINARIES {
+            write(&root.join(entry), bytes).unwrap();
+        }
+        write_json(&root.join("bootstrap.json"), &bootstrap_identity(bytes)).unwrap();
+        let mut installed = verification_identity(&path, &runtime).unwrap();
+        installed.actor = FileIdentity::of(bytes);
+        let permanent_receipt = verification_path(&root, &runtime, &installed.actor);
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
+        assert!(!permanent_receipt.exists());
+        write_json(&permanent_receipt, &installed).unwrap();
+        check_launcher_receipt(&root, &pair, inventory).unwrap();
+        assert!(
+            check_launcher_receipt(&root, &pair, &FileIdentity::of(b"other snapshot")).is_err()
+        );
+        installed.inventory.sha256 = "0".repeat(64);
+        write_json(&permanent_receipt, &installed).unwrap();
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
         command(&root, &pair, &settings).unwrap();
         proof.actor.sha256 = "0".repeat(64);
         write_json(&receipt, &proof).unwrap();

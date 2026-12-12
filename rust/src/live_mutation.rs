@@ -182,16 +182,27 @@ pub fn run(
     let document = live.session.active_document.clone();
     let mut cache = live.session.cache.take();
     let result=live.session.operation(|transport|{
-        let document=if transport.name()=="managed-dbus"{transport.active_document().unwrap_or(Value::Null)}else{document};
+        let managed = transport.name() == "managed-dbus";
+        let selection_edit = managed && matches!(command, Command::ApplySelection | Command::SetText);
+        let document=if managed {transport.active_document().unwrap_or(Value::Null)}else{document};
         let selection=match transport.selection(){
             Ok(selection)=>crate::live_models::ids(&selection["object_ids"]),
+            Err(error) if selection_edit => return Err(error),
             Err(error @ (Error::Protocol(_)|Error::Rejected)) if transport.name()=="extension-socket"=>return Err(error),
             Err(_)=>Vec::new(),
         };
         let mut record=live_records::new(workspace,tool,params,transport.name(),&document,selection,approval).map_err(Error::EditRefused)?;
         let frame=Frame{region:None,scale:None};
         let before=live_render::render(transport,cache.as_mut(),workspace,frame).ok().and_then(|r|r["artifact_path"].as_str().map(str::to_owned));
-        let mutation=match op(transport){
+        // Rendering can take long enough for the user to switch targets. A
+        // mismatch here is a clean refusal and must discard the proposed record.
+        let dispatch = || {
+            if selection_edit {
+                crate::live_managed::verify_edit_selection(&record["selection"], &transport.selection()?)?;
+            }
+            op(transport)
+        };
+        let mutation=match dispatch(){
             Ok(result)=>result,
             Err(error)=>{
                 if !(transport.name()=="extension-socket"&&matches!(error,Error::Protocol(_)|Error::Rejected)) {
@@ -219,13 +230,16 @@ pub fn run(
 }
 
 #[cfg(test)]
-mod audit_failure_tests {
+mod tests {
     use super::*;
     use crate::live_transport::{Preference, Probe, Transport};
-    struct Fake;
+    struct Fake {
+        selected: Option<&'static str>,
+        after_preview: Option<&'static str>,
+    }
     impl Transport for Fake {
         fn name(&self) -> &str {
-            "test"
+            "managed-dbus"
         }
         fn supports(&self, _: Command) -> bool {
             true
@@ -241,9 +255,95 @@ mod audit_failure_tests {
             Ok(json!({"window_id":"w","document_id":"d"}))
         }
         fn selection(&mut self) -> Result<Value, Error> {
-            Ok(json!({"object_ids":["r"],"count":1}))
+            let id = self
+                .selected
+                .ok_or(Error::Connection("unavailable selection"))?;
+            Ok(json!({"object_ids":[id],"count":1}))
+        }
+        fn render_view(&mut self, _: Option<[f64; 4]>, _: Option<f64>) -> Result<Vec<u8>, Error> {
+            self.selected = self.after_preview;
+            Ok(vec![1])
         }
     }
+
+    fn connected(selected: Option<&'static str>, after_preview: Option<&'static str>) -> Live {
+        let mut live = Live::new();
+        live.session.settings.enabled = true;
+        live.session
+            .connect(
+                Preference::NoFreeze,
+                &[Probe {
+                    name: "managed-dbus".into(),
+                    available: true,
+                    rank: 1,
+                    commands: vec![Command::ActiveDocument],
+                    no_freeze: true,
+                    detail: String::new(),
+                }],
+                |_| {
+                    Ok(Box::new(Fake {
+                        selected,
+                        after_preview,
+                    }))
+                },
+                || (),
+            )
+            .unwrap();
+        live
+    }
+
+    #[test]
+    fn switching_or_losing_the_selection_during_preview_does_not_retarget_an_edit() {
+        for (command, before, after) in [
+            (Command::ApplySelection, Some("a"), Some("b")),
+            (Command::SetText, Some("a"), Some("b")),
+            (Command::ApplySelection, Some("a"), None),
+            (Command::SetText, None, Some("b")),
+            (Command::ApplySelection, Some("a"), Some("a")),
+            (Command::InsertSvg, Some("a"), Some("b")),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = Workspace {
+                roots: vec![root.path().canonicalize().unwrap()],
+                max_input: 4096,
+                max_output: 4096,
+            };
+            let mut live = connected(before, after);
+            let mut dispatched = false;
+            let result = run(
+                &mut live,
+                &workspace,
+                command.name(),
+                json!({}),
+                command,
+                Some("approved"),
+                |_| {
+                    dispatched = true;
+                    Ok(json!({"affected_ids":["a"],"count":1,"undo_friendly":true}))
+                },
+            );
+            let allowed = before == after || command == Command::InsertSvg;
+            assert_eq!(dispatched, allowed, "{command:?} {before:?} {after:?}");
+            assert_eq!(result.is_ok(), allowed);
+            let records = live_records::list(&workspace);
+            if before.is_none() {
+                assert_eq!(records["count"], 0);
+                continue;
+            }
+            assert_eq!(records["count"], 1);
+            let record = &records["operations"][0];
+            assert_eq!(record["selection"], json!(["a"]));
+            assert_eq!(
+                record["status"],
+                if allowed { "applied" } else { "discarded" }
+            );
+            if !allowed {
+                assert_eq!(record["completion_uncertain"], false);
+                assert_eq!(record["affected_ids"], json!([]));
+            }
+        }
+    }
+
     #[test]
     fn audit_failure_after_dispatch_preserves_uncertainty_and_never_retries() {
         for succeeded in [true, false] {
@@ -255,23 +355,7 @@ mod audit_failure_tests {
                 max_input: 4096,
                 max_output: 4096,
             };
-            let mut live = Live::new();
-            live.session.settings.enabled = true;
-            live.session
-                .connect(
-                    Preference::NoFreeze,
-                    &[Probe {
-                        name: "test".into(),
-                        available: true,
-                        rank: 1,
-                        commands: vec![Command::ActiveDocument],
-                        no_freeze: true,
-                        detail: String::new(),
-                    }],
-                    |_| Ok(Box::new(Fake)),
-                    || (),
-                )
-                .unwrap();
+            let mut live = connected(Some("r"), Some("r"));
             let dispatched = std::cell::Cell::new(0);
             let operations = workspace.roots[0].join(".inkscape-mcp/live/operations");
             let retained = workspace.roots[0].join("retained-operations");
