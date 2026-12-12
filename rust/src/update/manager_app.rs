@@ -518,20 +518,55 @@ fn verify_prepared(root: &Path, plan: &Plan, review: &str) -> Result<()> {
     release::verify(&plan.stage, &online.manifest)
 }
 
-/// A verified new Manager acknowledges actual startup. Launch Services success
-/// alone is not activation success. The old app/bootstrap remain available.
-fn finish_online(root: &Path, source: &Path) -> Result<Option<bool>> {
+/// The relocating helper may have stopped after publishing the new app. Only
+/// the verified target can acknowledge that move. Never move a running bundle.
+fn acknowledge_relocation(root: &Path, plan: &Plan) -> Result<()> {
+    let absent = |path: &Path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let limit = 1024 * 1024 * 1024;
+    let expected = serde_json::to_vec_pretty(plan).map_err(|e| e.to_string())?;
+    if plan.online.is_some()
+        || !plan.source.is_absolute()
+        || plan
+            .source
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || plan.source == plan.target
+        || plan.source == plan.stage
+        || plan.source == plan.backup
+        || !absent(&plan.stage)
+        || inventory(&plan.target, limit)? != plan.after
+        || match &plan.before {
+            Some(before) => inventory(&plan.backup, limit)? != *before,
+            None => !absent(&plan.backup),
+        }
+        || super::instructions::read(&root.join("manager-prepared.json"), 2 * 1024 * 1024)?
+            != expected
+        || super::instructions::read(&root.join("manager-journal.json"), 2 * 1024 * 1024)?
+            != expected
+    {
+        return Err("Manager files changed during relocation; journal preserved.".into());
+    }
+    fs::remove_file(root.join("manager-journal.json")).map_err(|e| e.to_string())?;
+    sync_dir(root)
+}
+
+/// A verified new Manager acknowledges actual startup. The installation lock
+/// is held by prepare; load validates the names and exact destination first.
+fn finish_startup(root: &Path, source: &Path, user: &Path) -> Result<Option<Value>> {
     if !present(&root.join("manager-journal.json")) {
         return Ok(None);
     }
     let plan = load(root, "manager-journal.json")?;
-    let Some(online) = &plan.online else {
-        return Ok(None);
-    };
     if source != plan.target {
         return Ok(None);
     }
     let _app_lock = Lock::manager(source.parent().unwrap())?;
+    let mut result = installed_status(source, user, Path::new("/Applications"));
+    let Some(online) = &plan.online else {
+        verify(source)?;
+        acknowledge_relocation(root, &plan)?;
+        return Ok(Some(result));
+    };
     release::verify(source, &online.manifest)?;
     if observations(root)? != online.observations {
         return Err("Installation changed during Manager restart; journal preserved.".into());
@@ -560,7 +595,15 @@ fn finish_online(root: &Path, source: &Path) -> Result<Option<bool>> {
     }
     let healthy = health.is_ok();
     commit_manager_journal(root)?;
-    Ok(Some(healthy))
+    result["manager_update_completed"] = json!(true);
+    result["runtime_warning"] = json!(if healthy {
+        None
+    } else {
+        Some(
+            "Manager updated. The existing MCP installation needs verification or repair. Choose Review changes.",
+        )
+    });
+    Ok(Some(result))
 }
 
 pub fn recover_online(root: &Path) -> Result<bool> {
@@ -1050,17 +1093,7 @@ pub fn prepare(root: &Path) -> Result<Value> {
     mkdir(&parent)?;
     mkdir(root)?;
     let _lock = startup_lock(root)?;
-    let status = || installed_status(&source, &parent, Path::new("/Applications"));
-    if let Some(healthy) = finish_online(root, &source)? {
-        let mut result = status();
-        result["manager_update_completed"] = json!(true);
-        result["runtime_warning"] = json!(if healthy {
-            None
-        } else {
-            Some(
-                "Manager updated. The existing MCP installation needs verification or repair. Choose Review changes.",
-            )
-        });
+    if let Some(result) = finish_startup(root, &source, &parent)? {
         return Ok(result);
     }
     // The journal may target /Applications even when this distribution would
@@ -1069,7 +1102,11 @@ pub fn prepare(root: &Path) -> Result<Value> {
     let _app_lock = Lock::manager(&parent)?;
     let target = parent.join(APP);
     if installed_location(&source, &parent) {
-        return Ok(status());
+        return Ok(installed_status(
+            &source,
+            &parent,
+            Path::new("/Applications"),
+        ));
     }
     check_system_copy(&source, &target)?;
     idle(&target)?;
@@ -1955,9 +1992,10 @@ mod tests {
     }
 
     #[test]
-    fn relocation_preserves_a_busy_target_and_only_commits_on_accepted_launch() {
+    fn busy_relocation_can_be_acknowledged_by_the_published_manager() {
         let (_temp, root, plan) = fixture();
         let journal = root.join("manager-journal.json");
+        write_json(&root.join("manager-prepared.json"), &plan).unwrap();
         fs::rename(&plan.target, &plan.backup).unwrap();
         fs::rename(&plan.stage, &plan.target).unwrap();
         let result = finish_relocation(&root, Err("open timed out".into()), || {
@@ -1965,10 +2003,71 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "destination busy");
         assert!(present(&journal));
+        acknowledge_relocation(&root, &plan).unwrap();
         assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.after);
         assert_eq!(inventory(&plan.backup, 1000).unwrap(), plan.before.unwrap());
-        finish_relocation(&root, Ok(()), || unreachable!()).unwrap();
         assert!(!present(&journal));
+    }
+
+    #[test]
+    fn fresh_relocation_requires_an_absent_backup_before_acknowledgment() {
+        let (_temp, root, mut plan) = fixture();
+        plan.before = None;
+        fs::rename(&plan.target, &plan.backup).unwrap();
+        fs::rename(&plan.stage, &plan.target).unwrap();
+        let journal = root.join("manager-journal.json");
+        write_json(&journal, &plan).unwrap();
+        write_json(&root.join("manager-prepared.json"), &plan).unwrap();
+        assert!(acknowledge_relocation(&root, &plan).is_err());
+        assert!(present(&journal));
+        fs::rename(&plan.backup, root.join("unrelated")).unwrap();
+        acknowledge_relocation(&root, &plan).unwrap();
+        assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.after);
+        assert!(!present(&journal));
+    }
+
+    #[test]
+    fn relocation_acknowledgment_preserves_conflicting_state() {
+        for change in [
+            "target",
+            "backup",
+            "missing backup",
+            "stage",
+            "journal",
+            "prepared",
+            "source",
+        ] {
+            let (_temp, root, mut plan) = fixture();
+            let journal = root.join("manager-journal.json");
+            let prepared = root.join("manager-prepared.json");
+            fs::rename(&plan.target, &plan.backup).unwrap();
+            fs::rename(&plan.stage, &plan.target).unwrap();
+            if change == "source" {
+                plan.source = plan.target.clone();
+            }
+            write_json(&journal, &plan).unwrap();
+            write_json(&prepared, &plan).unwrap();
+            match change {
+                "target" => write(&plan.target.join("payload"), b"changed").unwrap(),
+                "backup" => write(&plan.backup.join("payload"), b"changed").unwrap(),
+                "missing backup" => fs::rename(&plan.backup, root.join("elsewhere")).unwrap(),
+                "stage" => std::os::unix::fs::symlink(root.join("missing"), &plan.stage).unwrap(),
+                "journal" => write(&journal, b"changed").unwrap(),
+                "prepared" => write(&prepared, b"changed").unwrap(),
+                _ => {}
+            }
+            let state = || {
+                (
+                    inventory(&root, 65536).unwrap(),
+                    inventory(&plan.target, 65536).unwrap(),
+                    inventory(&plan.backup, 65536).ok(),
+                    fs::read_link(&plan.stage).ok(),
+                )
+            };
+            let before = state();
+            assert!(acknowledge_relocation(&root, &plan).is_err(), "{change}");
+            assert_eq!(state(), before, "{change}");
+        }
     }
 
     #[test]
