@@ -34,6 +34,29 @@ fn identity(document: &Value) -> Result<Identity, Error> {
         document["document_id"].as_str().unwrap_or(""),
     )
 }
+pub(crate) fn verify_edit_selection(expected: &Value, current: &Value) -> Result<(), Error> {
+    if !expected.is_array() || expected != &current["object_ids"] {
+        return Err(Error::EditRefused(
+            "The selection changed before the edit. Check the selected objects and try again."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+fn confirm_legacy_fill(
+    before: &Value,
+    after: Result<Value, Error>,
+    mut result: Value,
+) -> Result<Value, Error> {
+    // Legacy DBus has no native acknowledgement of the affected IDs. A failed
+    // or changed selection after dispatch cannot be reported as a clean refusal.
+    let after = after.map_err(|_| Error::Uncertain)?;
+    verify_edit_selection(&before["object_ids"], &after).map_err(|_| Error::Uncertain)?;
+    result["affected_ids"] = after["object_ids"].clone();
+    result["count"] = after["count"].clone();
+    result["detail"] = json!("changed fill on the current selection; use Inkscape Undo to revert");
+    Ok(result)
+}
 pub struct Managed {
     pub dbus: Dbus,
     stream: PathBuf,
@@ -45,6 +68,7 @@ pub struct Managed {
     owner: Option<ThreadId>,
     depth: usize,
     root_id: Option<String>,
+    operation_selection: Option<Value>,
     effect_directory: Option<PathBuf>,
 }
 impl Managed {
@@ -61,6 +85,7 @@ impl Managed {
             owner: None,
             depth: 0,
             root_id: None,
+            operation_selection: None,
             effect_directory: None,
         }
     }
@@ -84,6 +109,18 @@ impl Managed {
     fn edit_available(&mut self) -> Result<bool, Error> {
         Ok(self.effect_directory.is_some() && self.dbus.bus.effect_available(Action::Edit))
     }
+    fn selection_for_edit(&mut self) -> Result<Value, Error> {
+        let selected = self.selection()?;
+        if let Some(expected) = &self.operation_selection {
+            verify_edit_selection(expected, &selected)?;
+        }
+        if selected["count"] == 0 {
+            return Err(Error::Protocol(
+                "select an object in the managed Inkscape window first",
+            ));
+        }
+        Ok(selected)
+    }
     fn edit_selection(&mut self, operation: &str, mut params: Value) -> Result<Value, Error> {
         if !self.edit_available()? {
             return Err(Error::Unsupported(
@@ -97,13 +134,14 @@ impl Managed {
         let nonce = format!("mcp_{}", uuid::Uuid::new_v4().simple());
         self.operation(|this| {
             this.require_selected()?;
-            let selected=this.selection()?;
-            if selected["count"]==0 { return Err(Error::Protocol("select an object in the managed Inkscape window first")); }
             let svg=this.document_svg()?;
             let document=crate::xml::parse(svg.as_bytes(),this.dbus.max_input).map_err(|_|Error::Protocol("active document export is invalid"))?;
             let root=document.get_root_element().ok_or(Error::Protocol("active document export is invalid"))?;
             let ids:Vec<_>=crate::document::elements(root).iter().filter_map(|node|node.get_property_no_ns("id").filter(|id|!id.is_empty())).collect();
             let fingerprint=crate::live_effect::fingerprint(&svg,this.dbus.max_input)?;
+            // The native helper also checks these exact IDs against Inkscape
+            // immediately before applying the fingerprinted edit.
+            let selected=this.selection_for_edit()?;
             if operation == "package" {
                 if !this.guarded { return Err(Error::Unsupported("reviewed packages require document context protection")); }
                 let expected_document = params.as_object_mut().unwrap().remove("expected_document").ok_or(Error::Protocol("reviewed document required"))?;
@@ -434,6 +472,7 @@ impl Transport for Managed {
         }
         if self.depth == 0 {
             self.dbus.bind_context(None);
+            self.operation_selection = None;
             self.current = None;
             self.lock = None;
             self.stdout = None;
@@ -466,18 +505,9 @@ impl Transport for Managed {
         }
         self.operation(|this| {
             this.require_selected()?;
-            let selection = this.selection()?;
-            if selection["count"] == 0 {
-                return Err(Error::Protocol(
-                    "select an object in the managed Inkscape window first",
-                ));
-            }
-            let mut result = this.dbus.apply_selection(style, None)?;
-            result["affected_ids"] = selection["object_ids"].clone();
-            result["count"] = selection["count"].clone();
-            result["detail"] =
-                json!("changed fill on the current selection; use Inkscape Undo to revert");
-            Ok(result)
+            let selection = this.selection_for_edit()?;
+            let result = this.dbus.apply_selection(style, None)?;
+            confirm_legacy_fill(&selection, this.selection(), result)
         })
     }
     fn set_text(&mut self, text: &str) -> Result<Value, Error> {
@@ -518,7 +548,12 @@ impl Transport for Managed {
                     && let Some(mut ids) = crate::live_selection::parse(text)?
                 {
                     ids.retain(|id| Some(id) != this.root_id.as_ref());
-                    return Ok(json!({"count":ids.len(),"object_ids":ids}));
+                    let selected = json!({"count":ids.len(),"object_ids":ids});
+                    // Nested reads, including those around a preview, cannot
+                    // replace the selection recorded by the outer operation.
+                    this.operation_selection
+                        .get_or_insert_with(|| selected["object_ids"].clone());
+                    return Ok(selected);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1259,6 +1294,62 @@ mod tests {
         }
     }
     #[test]
+    fn a_late_switch_cannot_retarget_native_edits_or_legacy_fill() {
+        for mode in ["effect-success", "effect-absent"] {
+            let (root, dbus, log) = fixture_for_effect(mode);
+            let dir = root.path().canonicalize().unwrap();
+            let mut backend = Managed::new(dbus, dir.join("stdout.log"), false);
+            backend.effect_directory(dir.clone());
+            let result = backend.operation(|this| {
+                assert_eq!(this.selection()?["object_ids"], json!(["r"]));
+                std::fs::write(
+                    dir.join("probe-control.json"),
+                    br#"{"selection_ids":["g"]}"#,
+                )
+                .unwrap();
+                assert_eq!(this.selection()?["object_ids"], json!(["g"]));
+                this.apply_selection(
+                    &std::collections::BTreeMap::from([("fill".into(), "red".into())]),
+                    None,
+                )
+            });
+            assert!(
+                matches!(result, Err(Error::EditRefused(_))),
+                "{mode} {result:?}"
+            );
+            assert!(!dir.join("insert-request.json").exists());
+            assert!(!dir.join("captured-request.json").exists());
+            assert!(!trace(&log).iter().any(|args| {
+                args.get(7)
+                    .is_some_and(|method| method.ends_with(".Activate"))
+                    && args.iter().any(|action| {
+                        matches!(
+                            action.as_str(),
+                            "object-set-property" | "org.inkscape-mcp.edit.noprefs"
+                        )
+                    })
+            }));
+            assert!(backend.operation_selection.is_none());
+            assert_eq!(backend.selection().unwrap()["object_ids"], json!(["g"]));
+        }
+    }
+
+    #[test]
+    fn lost_or_changed_selection_after_legacy_fill_has_uncertain_outcome() {
+        let before = json!({"object_ids":["r"], "count":1});
+        for after in [
+            Ok(json!({"object_ids":["g"], "count":1})),
+            Ok(json!({"object_ids":[], "count":0})),
+            Err(Error::Connection("lost selection reply")),
+        ] {
+            assert_eq!(
+                confirm_legacy_fill(&before, after, json!({})),
+                Err(Error::Uncertain)
+            );
+        }
+    }
+
+    #[test]
     fn unselected_and_absent_helper_refuse_before_request_or_mutation_and_legacy_fill_remains() {
         let (root, dbus, log) = fixture_for_effect("effect-success");
         let mut backend = Managed::new(
@@ -1304,6 +1395,16 @@ mod tests {
         assert_eq!(
             value["detail"],
             "changed fill on the current selection; use Inkscape Undo to revert"
+        );
+        let calls = trace(&legacy_log);
+        let actions: Vec<_> = calls
+            .iter()
+            .filter_map(|args| args.get(8).map(String::as_str))
+            .filter(|action| matches!(*action, "select-list" | "object-set-property"))
+            .collect();
+        assert_eq!(
+            actions,
+            ["select-list", "object-set-property", "select-list"]
         );
         assert!(
             !trace(&legacy_log)

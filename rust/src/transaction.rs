@@ -409,7 +409,9 @@ where
     };
     let pre = publish_snapshot(registry, &lock, plan, &bytes)?;
     let preview_before =
-        preview::operation_preview(&registry.workspace, &lock, &operation, "before");
+        preview::operation_preview(&registry.workspace, &lock, &operation, "before", &bytes);
+    // A failed render is optional. Losing the document during the render is fatal.
+    lock.verify(&registry.workspace)?;
     // Publish the recovery link and journal before replacing the head. A crash
     // can then be distinguished from a completed edit without guessing.
     record["snapshot_id"] = pre["snapshot_id"].clone();
@@ -439,7 +441,8 @@ where
     #[cfg(test)]
     after_working_test();
     lock.verify(&registry.workspace)?;
-    let preview_after = preview::operation_preview(&registry.workspace, &lock, &operation, "after");
+    let preview_after =
+        preview::operation_preview(&registry.workspace, &lock, &operation, "after", &after);
     journal.verify_publication(registry, &lock)?;
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["status"] = json!("applied");

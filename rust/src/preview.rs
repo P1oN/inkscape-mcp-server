@@ -18,8 +18,9 @@ pub fn operation_preview(
     lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
+    svg: &[u8],
 ) -> Option<PublishedPreview> {
-    match operation_preview_inner(workspace, lock, operation, phase) {
+    match operation_preview_inner(workspace, lock, operation, phase, svg) {
         Ok(path) => Some(path),
         Err(error) => {
             eprintln!(
@@ -36,16 +37,18 @@ fn operation_preview_inner(
     lock: &DocumentLock<'_>,
     operation: &str,
     phase: &str,
+    svg: &[u8],
 ) -> Result<PublishedPreview, String> {
     let entry = lock.entry;
     let binary = process::inkscape_binary().ok_or("Inkscape is unavailable")?;
-    let bytes = workspace.read(entry.root, &entry.working(), workspace.max_input)?;
-    let document = xml::parse(&bytes, workspace.max_input)?;
+    let document = xml::parse(svg, workspace.max_input)?;
     let root = document
         .get_root_element()
         .ok_or("document could not be parsed safely")?;
     ensure_raster_bounds(&root)?;
-    let input_bytes = crate::render::input(workspace, entry)?;
+    // Use the exact transaction bytes, retaining the source's asset base.
+    let input_bytes =
+        crate::engine_input::prepare(workspace, entry.root, Path::new(&entry.source), svg)?;
     let temporary = tempfile::Builder::new()
         .prefix("imcp-render-")
         .tempdir()
@@ -100,10 +103,34 @@ fn operation_preview_inner(
         }
     }
     let png = stage.read(0, Path::new("output.png"), workspace.max_output)?;
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !valid_preview(&png, crate::render::cap()) {
         return Err("render failed".into());
     }
     publish(workspace, lock, operation, phase, &png)
+}
+
+// A successful exit and a PNG signature do not guarantee a complete render.
+fn valid_preview(bytes: &[u8], cap: u32) -> bool {
+    let Ok(mut reader) = png::Decoder::new(std::io::Cursor::new(bytes)).read_info() else {
+        return false;
+    };
+    let info = reader.info();
+    if info.width > cap
+        || info.height > cap
+        || info.animation_control.is_some()
+        || reader
+            .output_buffer_size()
+            .is_none_or(|size| size > 512 * 1024 * 1024)
+    {
+        return false;
+    }
+    loop {
+        match reader.next_interlaced_row() {
+            Ok(Some(_)) => (),
+            Ok(None) => return reader.finish().is_ok(),
+            Err(_) => return false,
+        }
+    }
 }
 
 fn publish(
@@ -124,11 +151,7 @@ fn publish(
 }
 
 fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {
-    let cap = std::env::var("INKSCAPE_MCP_MAX_EXPORT_PX")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|cap| *cap >= 1)
-        .unwrap_or(8192) as f64;
+    let cap = f64::from(crate::render::cap());
     let pattern = regex::Regex::new(
         r"^\s*([+-]?(?:[0-9]*\.?[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(px|pt|pc|mm|cm|in)?\s*$",
     )
@@ -182,6 +205,22 @@ fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::document::Entry;
+
+    #[test]
+    fn only_complete_bounded_pngs_are_published() {
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 2, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0, 1])
+            .unwrap();
+        assert!(valid_preview(&bytes, 2));
+        assert!(!valid_preview(&bytes, 1));
+        assert!(!valid_preview(&bytes[..8], 2));
+        assert!(!valid_preview(&bytes[..bytes.len() - 12], 2));
+        bytes[42] ^= 1;
+        assert!(!valid_preview(&bytes, 2));
+    }
 
     #[test]
     fn preview_cannot_recreate_or_write_into_a_replaced_document() {
