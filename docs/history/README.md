@@ -1,5 +1,8 @@
 # History and acceptance evidence
 
+- [SVG edit and retention audit, 2026-12-12](reports/performance-2026-12-12.md)
+  covers preview costs, snapshot cleanup and synthetic live reads.
+
 - [Five-task MCP showcase sprint, 2026-11-15](reports/mcp-showcase-2026-11-15.md):
   MCP-authored repository artwork, line creation fix, real-STDIO and rendered validation.
 

@@ -15,18 +15,25 @@ before publication. New transactions record instruction origins in their backup.
 [Manager discovery](install/manager-self-update.md) checks candidate compatibility
 with the selected and rollback pairs.
 
-Validated on Apple Silicon macOS from a worktree based on `9b04814`. Both Cargo
-graphs passed formatting, Clippy with warnings denied and tests (403 server, 30
-tooling, including hidden AppKit routing, excluding nested child output). All 16 discovery configurations and
-both generated catalogs matched. The ten STDIO suites, live-workflow and isolated
-installer acceptance passed. Separate package builds of the base commit and worktree
-exercised runtime-only, instructions-only and combined updates and rollback against a
-deterministic transport. A controlled two-process preview race kept the applied
-fill in three runs and left every source SVG intact. Installer acceptance covered
-workspace changes on reconnect, missing client CLI, no-op save, launcher permission
-repair and rollback. Native signed Manager restart, interactive Inkscape editing,
-DMG mounting and clean-machine installation remain separate acceptance gates.
-No installed profile, signed app or live session was changed.
+[Software updates](install/manager-self-update.md) follows Manager boards 45–46.
+The opening screen gives the update status. **Versions and history** contains
+component identities, saved records and release links. The read-only connection
+check uses an isolated verified Runtime copy. A local signed build is available
+through the private candidate command in [CONTRIBUTING](../CONTRIBUTING.md).
+
+The first integrated qualification on Apple Silicon macOS used build
+`8a94195396280f9e` from `d88b24d`, before the new status view and retention
+changes. It upgraded a private profile from the published v0.1.12 DMG, changed
+workspace without reinstalling, rolled back and reconnected isolated Codex
+app-server sessions. The package, installer, 19 interrupted publication
+boundaries, signed Manager restart fixture, independent downloaded updates with
+a deterministic transport, and 128 launcher sessions passed. This differs
+from a second-Mac install or an interactive Inkscape GUI test.
+
+Explicit maintenance preserves old previews without hashes. New operations
+bind before/after PNG identities. A bounded cleanup removes those files only
+when their records expire, and skips busy documents. An interruption can leave
+unreferenced files. Never infer ownership from a filename alone.
 
 ## MCP repository showcase — 2026-11-15
 
