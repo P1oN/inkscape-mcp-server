@@ -527,6 +527,21 @@ fn recovery_rechecks_the_remaining_work_after_another_interruption() {
         remaining["client_paths"],
         json!([f.home.join(".claude.json")])
     );
+    let retried = recovery::load(&f.root, &|root, settings| {
+        clients::inspect_with(root, settings, &f.home, &f.codex)
+    })
+    .unwrap();
+    for expected in [&f.codex, &f.home, &archive, f.skill.parent().unwrap()] {
+        let sync = retried.sync_parents(|path| {
+            if path == expected {
+                Err("simulated sync failure".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(sync.unwrap_err(), "simulated sync failure");
+        assert!(f.root.join(recovery::JOURNAL).is_file());
+    }
     f.apply(&remaining).unwrap();
     assert_eq!(
         state::metadata(&f.codex.join("config.toml")).unwrap().ino(),

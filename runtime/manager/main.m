@@ -99,6 +99,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @property BOOL recoveringRemoval;
 @property BOOL removalRecoveryRequired;
 @property BOOL discardingAtStartup;
+@property BOOL retryRelocation;
 @property BOOL inspected;
 @property NSString *completionMessage;
 @property NSString *legacySource;
@@ -602,6 +603,30 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     }
     return [NSString stringWithFormat:@"Runtime %@ → %@ (%@)\nInstructions %@ → %@ (%@)",runtime[@"from"],runtime[@"to"],runtime[@"reason"],from,to,text[@"reason"]];
 }
+- (BOOL)confirmDiscardAtStartup:(BOOL)installed {
+    NSAlert *alert=[NSAlert new];alert.messageText=@"An earlier Manager update is waiting";
+    alert.informativeText=installed ? @"Discard its temporary copy to check for a newer version. Your installed version will stay in place." :
+        @"Discard the previous temporary copy to review this installation. Nothing will be installed until you confirm.";
+    [alert addButtonWithTitle:installed ? @"Keep for later" : @"Cancel"];
+    [alert addButtonWithTitle:@"Discard pending update"];
+    return [alert runModal]==NSAlertSecondButtonReturn;
+}
+- (BOOL)handlePendingUpdate:(NSDictionary *)result {
+    NSDictionary *pending=result[@"pending_manager_update"];
+    if(!pending)return NO;
+    if(![pending isKindOfClass:NSDictionary.class] || ![pending[@"preparation_id"] isKindOfClass:NSString.class] ||
+       ![[NSUUID alloc] initWithUUIDString:pending[@"preparation_id"]] ||
+       ![pending[@"online"] isKindOfClass:NSNumber.class] || ![result[@"manager_ready"] isKindOfClass:NSNumber.class]){
+        [self failManagerUpdate:@"Manager couldn’t verify the pending update. No files were changed."];return YES;
+    }
+    BOOL installed=[result[@"manager_ready"] boolValue];
+    if([self confirmDiscardAtStartup:installed]){
+        self.discardingAtStartup=YES;self.retryRelocation=!installed;
+        [self discardManagerPreparation:pending online:[pending[@"online"] boolValue]];
+    }else if(installed)[self inspect];
+    else [NSApp terminate:nil];
+    return YES;
+}
 - (void)run:(NSArray *)arguments request:(NSDictionary *)request {
     if(self.running)return;
     BOOL uninstall=[arguments.firstObject isEqual:@"uninstall"];
@@ -648,12 +673,14 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
                 [discard[@"preparation_id"] isEqual:arguments.lastObject];
             BOOL quit=self.quitAfterDiscard;self.quitAfterDiscard=NO;
             BOOL inspectAfter=self.discardingAtStartup;self.discardingAtStartup=NO;
+            BOOL relocateAgain=self.retryRelocation;self.retryRelocation=NO;
             NSString *failure=self.discardFailure;self.discardFailure=nil;
             if(!ok){
                 self.reviewOffer=nil;
                 [self failManagerUpdate:@"Installation was cancelled. Manager couldn’t safely remove the temporary copy."];
             }else if(failure)[self failManagerUpdate:failure];
             else if(quit)[NSApp terminate:nil];
+            else if(relocateAgain)[self run:@[@"manager-prepare"] request:nil];
             else if(inspectAfter)[self inspect];
             else if([arguments.firstObject isEqual:@"manager-online-cancel"])[self finishCancelledReview];
             else [NSApp terminate:nil];
@@ -676,19 +703,10 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:result];return;}
         if([arguments containsObject:@"manager-prepare"]){
             self.otherManagerApplication=[result[@"other_manager_application"] isKindOfClass:NSString.class] ? result[@"other_manager_application"] : nil;
+            if([self handlePendingUpdate:result])return;
             if([result[@"manager_ready"] boolValue]){
                 if([result[@"manager_update_completed"] boolValue])self.managerOutcome=@"updated";
                 self.pendingRuntimeWarning=[result[@"runtime_warning"] isKindOfClass:NSString.class] ? result[@"runtime_warning"] : nil;
-                NSDictionary *pending=result[@"pending_manager_update"];
-                if([pending isKindOfClass:NSDictionary.class] && [pending[@"preparation_id"] isKindOfClass:NSString.class] &&
-                   [[NSUUID alloc] initWithUUIDString:pending[@"preparation_id"]]){
-                    NSAlert *alert=[NSAlert new];alert.messageText=@"An earlier Manager update is waiting";
-                    alert.informativeText=@"Discard the temporary copy to check for a newer version. Your installed version will stay in place.";
-                    [alert addButtonWithTitle:@"Keep for later"];[alert addButtonWithTitle:@"Discard pending update"];
-                    if([alert runModal]==NSAlertSecondButtonReturn){
-                        self.discardingAtStartup=YES;[self discardManagerPreparation:pending online:YES];return;
-                    }
-                }
                 [self inspect];return;
             }
             BOOL replacing=[result[@"replaces_existing_manager"] boolValue];
@@ -814,6 +832,7 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
     if(self.repairRequired && self.legacySource)message=@"Select the existing installation in Advanced and repair it before importing another setup.";
     else if([self.repairKind isEqual:@"unavailable"])message=result[@"diagnostic"] ?: @"Manager can’t safely repair this installation. Your files are unchanged.";
     else if(self.repairRequired && !self.inkscape)message=@"Choose Inkscape again to review a repair. Your drawings will stay in place.";
+    else if([result[@"repair_receipt"] isEqual:@YES])message=@"The launcher needs to verify this connection again. Your versions will stay the same.";
     else if([self.repairKind isEqual:@"launcher"] || [installed[@"bootstrap_damaged"] boolValue])message=@"The launcher needs repair. Your installed versions will stay the same.";
     else if(self.recoveryRequired)message=@"An interrupted installation needs recovery. Choose Recover / retry.";
     else if([result[@"state"] isEqualToString:@"damaged"])message=@"This installation could not be verified. Recover it or select another installation in Advanced.";

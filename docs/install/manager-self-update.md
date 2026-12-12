@@ -55,8 +55,10 @@ Choose **Review Manager update…** to download and verify the candidate. Review
 installed and target Manager/bootstrap identities, exact destination, changed bootstrap files
 and hashes, publisher, and restart requirement. Only **Update Manager and restart** authorizes
 publication. Cancelling discards the matching verified staged app and leaves installed files
-unchanged. A changed or in-use stage is preserved with a warning. Another review runs
-preparation again before asking for consent.
+unchanged. A changed or in-use stage is preserved with a warning. You can discard
+a pending copy after ejecting the original disk image or replacing the installed
+Manager. An interrupted discard can resume after verifying the remaining files.
+Another review runs preparation again before asking for consent.
 Versions and history lists Manager, runtime, instruction content and permanent launcher
 separately. Full paths, revisions and hashes are available in **View exact file changes**,
 a scrollable view separate from the main confirmation. Preparation, handoff, permissions,

@@ -166,10 +166,12 @@ fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans()
         before: Some(inventory(&target, 1000).unwrap()),
         after,
         online: None,
+        retiring: None,
     };
     let prepared = root.join("manager-prepared.json");
     write_json(&prepared, &plan).unwrap();
     let resume = |src: &Path| {
+        verify(src)?;
         let cached = json::<Plan>(&prepared)?;
         resume_local(
             &root,
@@ -187,11 +189,21 @@ fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans()
     assert!(resume(&source).is_err());
     assert_eq!(fs::read(stage.join("unrecognized")).unwrap(), b"preserve");
     fs::remove_file(stage.join("unrecognized")).unwrap();
-    let cancel = |id: &str, kind| cancel_from(&root, &plan, &source, id, kind);
+    let cancel =
+        |id: &str, kind| cancel_from(&root, &mut json::<Plan>(&prepared)?, &source, id, kind);
     let offline = PreparationKind::Offline;
     assert!(cancel("another-preparation", offline).is_err());
     assert!(cancel(&id, PreparationKind::Online).is_err());
-    assert!(cancel_from(&root, &plan, &target, &id, offline).is_err());
+    assert!(
+        cancel_from(
+            &root,
+            &mut json::<Plan>(&prepared).unwrap(),
+            &target,
+            &id,
+            offline
+        )
+        .is_err()
+    );
     for file in [
         plan.backup.clone(),
         root.join("manager-journal.json"),
@@ -226,11 +238,11 @@ fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans()
     verify(&remounted).unwrap();
     assert_eq!(resume(&remounted).unwrap(), local_review(&plan));
     assert!(require_current_plan(&root, &plan).is_err());
-    let resumed = json::<Plan>(&prepared).unwrap();
+    let mut resumed = json::<Plan>(&prepared).unwrap();
     assert_eq!(resumed.source, remounted);
-    assert!(cancel_from(&root, &resumed, &source, &id, offline).is_err());
+    assert!(cancel_from(&root, &mut resumed, &source, &id, offline).is_err());
     assert_eq!(
-        cancel_from(&root, &resumed, &remounted, &id, offline).unwrap(),
+        cancel_from(&root, &mut resumed, &remounted, &id, offline).unwrap(),
         json!({"manager_cancelled":true,"preparation_id":id,"stage_removed":true})
     );
     assert!(absent(&stage) && absent(&prepared));
@@ -252,13 +264,13 @@ fn installed_manager_can_offer_discard_without_looking_up_the_latest_release() {
     // The old review cannot be activated after this change. It is still
     // eligible for explicit cancellation, even if the release is no longer listed.
     write(&root.join("settings.json"), b"new settings").unwrap();
-    let expected = json!({"preparation_id": plan.id, "tag":"v2.0.0"});
+    let expected = json!({"preparation_id": plan.id, "tag":"v2.0.0","online":true});
     let before = inventory(&root, 512 * 1024).unwrap();
     assert_eq!(
-        pending_update_from(&root, &plan.source, &plan),
+        discard_review(&root, &plan.source, &plan),
         Some(expected.clone())
     );
-    assert!(pending_update_from(&root, &plan.stage, &plan).is_none());
+    assert!(discard_review(&root, &plan.stage, &plan).is_none());
     assert_eq!(inventory(&root, 512 * 1024).unwrap(), before);
     write_json(
         &root.join("manager-recovery.json"),
@@ -267,7 +279,7 @@ fn installed_manager_can_offer_discard_without_looking_up_the_latest_release() {
     .unwrap();
     // Recovery may finish before the coordinator records its final error.
     assert_eq!(
-        pending_update_from(&root, &plan.source, &plan),
+        discard_review(&root, &plan.source, &plan),
         Some(expected.clone())
     );
     let outcome = root.join("manager-outcome.json");
@@ -276,25 +288,174 @@ fn installed_manager_can_offer_discard_without_looking_up_the_latest_release() {
         &json!({"error":"restart failed","preparation_id":"other"}),
     )
     .unwrap();
-    assert!(pending_update_from(&root, &plan.source, &plan).is_none());
+    assert!(discard_review(&root, &plan.source, &plan).is_none());
     write_json(
         &outcome,
         &json!({"error":"restart failed","preparation_id":plan.id}),
     )
     .unwrap();
     assert_eq!(
-        pending_update_from(&root, &plan.source, &plan),
+        discard_review(&root, &plan.source, &plan),
         Some(expected.clone())
     );
     mark_prepared(&root, &plan).unwrap();
-    assert_eq!(
-        pending_update_from(&root, &plan.source, &plan),
-        Some(expected)
-    );
+    assert_eq!(discard_review(&root, &plan.source, &plan), Some(expected));
     write_json(
         &root.join("manager-outcome.json"),
         &prepared_receipt("other", false),
     )
     .unwrap();
-    assert!(pending_update_from(&root, &plan.source, &plan).is_none());
+    assert!(discard_review(&root, &plan.source, &plan).is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn abandoned_review(test: impl FnOnce(&Path, &Path, &mut Plan)) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let apps = home.join("Applications");
+    let root = home.join("installation");
+    mkdir(&root).unwrap();
+    mkdir(&apps).unwrap();
+    let _lock = Lock::acquire(&root).unwrap();
+    let _apps_lock = Lock::manager(&apps).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let stage = apps.join(format!(".inkscape-mcp-manager-stage-{id}.app"));
+    let source = super::super::tests::signed_fixture(&home);
+    copy_verified_app(&source, &stage).unwrap();
+    let mut plan = Plan {
+        format: 1,
+        id: id.clone(),
+        source: source.clone(),
+        target: apps.join(APP),
+        backup: apps.join(format!(".inkscape-mcp-manager-backup-{id}.app")),
+        before: None,
+        after: inventory(&source, 1024 * 1024).unwrap(),
+        stage,
+        online: None,
+        retiring: None,
+    };
+    write_json(&root.join("manager-prepared.json"), &plan).unwrap();
+    let newer = home.join("Newer.app");
+    fs::rename(source, &newer).unwrap();
+    write(
+        &newer.join("Contents/Resources/instructions/initialize.txt"),
+        b"new signed release",
+    )
+    .unwrap();
+    crate::client_management::bounded_output(
+        std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&newer),
+        8192,
+    )
+    .unwrap();
+    verify(&newer).unwrap();
+    test(&root, &newer, &mut plan);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn newer_dmg_and_manually_installed_manager_can_only_discard_the_old_stage() {
+    abandoned_review(|root, newer, plan| {
+        let id = plan.id.clone();
+        let prepared = root.join("manager-prepared.json");
+        let current = inventory(newer, 1024 * 1024).unwrap();
+        let expected = json!({"online":false,"preparation_id":id});
+        assert!(absent(&plan.source));
+        assert_ne!(current, plan.after);
+        let response = resume_local(
+            root,
+            json(&prepared).unwrap(),
+            newer,
+            &plan.target,
+            &None,
+            &current,
+        )
+        .unwrap();
+        assert_eq!(
+            response,
+            json!({"manager_ready":false,"pending_manager_update":expected})
+        );
+        require_current_plan(root, plan).unwrap();
+        let target = plan.target.clone();
+        copy_verified_app(newer, &target).unwrap();
+        assert_eq!(discard_review(root, &target, plan), Some(expected));
+        let extra = plan.stage.join("unrecognized");
+        write(&extra, b"keep").unwrap();
+        assert!(discard_review(root, &target, plan).is_none());
+        assert!(cancel_from(root, plan, &target, &id, PreparationKind::Offline).is_err());
+        assert_eq!(fs::read(&extra).unwrap(), b"keep");
+        require_current_plan(root, plan).unwrap();
+        fs::remove_file(extra).unwrap();
+        cancel_from(root, plan, &target, &id, PreparationKind::Offline).unwrap();
+        assert_eq!(inventory(&target, 1024 * 1024).unwrap(), current);
+        assert!(absent(&plan.stage) && absent(&retired(plan)) && absent(&prepared));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn interrupted_cleanup_retries_only_the_recorded_directory_and_known_remaining_bytes() {
+    abandoned_review(|root, newer, plan| {
+        let id = plan.id.clone();
+        let prepared = root.join("manager-prepared.json");
+        let original: Plan = json(&prepared).unwrap();
+        let path = retired(plan);
+        let other = path.with_extension("other");
+        mkdir(&path).unwrap();
+        assert!(cancel_from(root, plan, newer, &id, PreparationKind::Offline).is_err());
+        require_current_plan(root, &original).unwrap();
+        fs::remove_dir(&path).unwrap();
+        retire_stage(root, plan, &path).unwrap();
+        assert_eq!(path.extension().unwrap(), "noindex");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+        assert!(require_current_plan(root, &original).is_err());
+        assert!(absent(&plan.stage));
+        fs::remove_file(path.join("Contents/Info.plist")).unwrap();
+        let mut resumed: Plan = json(&prepared).unwrap();
+        let retry = |plan: &mut Plan| cancel_from(root, plan, newer, &id, PreparationKind::Offline);
+        assert!(discard_review(root, newer, &resumed).is_some());
+        fs::rename(&path, &other).unwrap();
+        copy_tree(&other, &path, 1024 * 1024).unwrap();
+        assert!(retry(&mut resumed).is_err());
+        fs::rename(&path, path.with_extension("preserved")).unwrap();
+        fs::rename(&other, &path).unwrap();
+        let extra = path.join("extra");
+        write(&extra, b"keep").unwrap();
+        let remaining = inventory(&path, 1024 * 1024).unwrap();
+        assert!(retry(&mut resumed).is_err());
+        assert_eq!(inventory(&path, 1024 * 1024).unwrap(), remaining);
+        fs::remove_file(extra).unwrap();
+        retry(&mut resumed).unwrap();
+        assert!(absent(&path) && absent(&prepared));
+        assert!(path.with_extension("preserved").exists());
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cancellation_can_restart_before_the_rename_or_after_the_last_unlink() {
+    for before_rename in [true, false] {
+        abandoned_review(|root, newer, plan| {
+            let prepared = root.join("manager-prepared.json");
+            let id = plan.id.clone();
+            let path = retired(plan);
+            if before_rename {
+                plan.retiring = Some(directory_identity(&directory(&plan.stage).unwrap()).unwrap());
+                write_json(&prepared, plan).unwrap();
+            } else {
+                retire_stage(root, plan, &path).unwrap();
+                remove_stage(&path, &directory(&path).unwrap(), &plan.after, false).unwrap();
+            }
+            let mut resumed: Plan = json(&prepared).unwrap();
+            assert_eq!(
+                discard_review(root, newer, &resumed),
+                Some(json!({"online":false,"preparation_id":id}))
+            );
+            cancel_from(root, &mut resumed, newer, &id, PreparationKind::Offline).unwrap();
+            assert!(absent(&plan.stage) && absent(&path) && absent(&prepared));
+            assert!(absent(&plan.target));
+            verify(newer).unwrap();
+        });
+    }
 }

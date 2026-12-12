@@ -108,14 +108,18 @@ impl Skill {
     }
 }
 
-struct Recovery {
+pub(super) struct Recovery {
     summary: Value,
     journal: Journal,
+    parents: BTreeSet<PathBuf>,
     profiles: Vec<(PathBuf, Profile, Vec<u8>)>,
     skills: Vec<(PathBuf, Skill)>,
 }
 
-fn load(root: &Path, inspect: &impl Fn(&Path, &Settings) -> Result<Clients>) -> Result<Recovery> {
+pub(super) fn load(
+    root: &Path,
+    inspect: &impl Fn(&Path, &Settings) -> Result<Clients>,
+) -> Result<Recovery> {
     state::check_lock(root)?;
     let marker = root.join(JOURNAL);
     if !state::metadata(&marker)?.is_file() {
@@ -158,6 +162,7 @@ fn read_archive(
     let mut profiles = Vec::new();
     let mut names = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut parents = BTreeSet::new();
     for (entry, published) in bindings.into_iter().zip(&journal.published) {
         let (path, skill) = current.paths.get(&entry.name).ok_or(CONFLICT)?;
         if !seen.insert(path)
@@ -180,6 +185,7 @@ fn read_archive(
             return Err(CONFLICT.into());
         }
         let meta = state::metadata(path)?;
+        parents.insert(path.parent().ok_or(CONFLICT)?.to_owned());
         // A previous recovery may have already restored a profile using a
         // fresh inode. In that case it needs no write of any kind.
         if meta.is_file()
@@ -207,6 +213,8 @@ fn read_archive(
             return Err(CONFLICT.into());
         }
         let backup = archive.join(&skill.backup);
+        parents.insert(path.parent().ok_or(CONFLICT)?.to_owned());
+        parents.insert(archive.to_owned());
         if vacant(&backup)? {
             skill.verify(root, path)?;
         } else {
@@ -237,6 +245,7 @@ fn read_archive(
     Ok(Recovery {
         summary,
         journal,
+        parents,
         profiles,
         skills: pending,
     })
@@ -274,10 +283,23 @@ pub(super) fn apply(
     if !remaining.skills.is_empty() || !remaining.profiles.is_empty() {
         return Err(CONFLICT.into());
     }
+    // A previous attempt may have renamed an entry but failed to sync its
+    // parent. Visibility on retry alone does not establish durability.
+    remaining.sync_parents(sync_dir)?;
     plan.journal.retire(root)?;
     plan.summary["recovered"] = json!(true);
     plan.summary["recovery_required"] = json!(false);
     plan.summary["can_apply"] = json!(false);
     plan.summary["client_reconnect_required"] = json!(!plan.profiles.is_empty());
     Ok(plan.summary)
+}
+
+impl Recovery {
+    pub(super) fn sync_parents(&self, sync: impl Fn(&Path) -> Result<()>) -> Result<()> {
+        for parent in &self.parents {
+            guarded(parent)?;
+            sync(parent)?;
+        }
+        Ok(())
+    }
 }

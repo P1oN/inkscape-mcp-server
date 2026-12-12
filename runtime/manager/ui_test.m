@@ -16,6 +16,7 @@
 - (void)run:(NSArray *)arguments request:(NSDictionary *)request {self.lastArguments=arguments;self.lastRequest=request;}
 - (BOOL)confirmRollback {return self.approveRollback;}
 - (BOOL)confirmRemoval:(NSDictionary *)plan {return self.approveRemoval;}
+- (BOOL)confirmDiscardAtStartup:(BOOL)installed {return YES;}
 - (void)startUpdateCheck {self.checksStarted++;}
 - (void)beginManagerActivation:(NSDictionary *)result {self.activatedReview=result;}
 - (NSPasteboard *)technicalPasteboard {return self.testPasteboard;}
@@ -168,6 +169,13 @@ int main(void) {@autoreleasepool {
     require([closing applicationShouldTerminate:NSApp]==NSTerminateCancel && closing.quitAfterDiscard &&
         [closing.lastArguments isEqual:manager.lastArguments],@"quitting online review must wait for cancellation");
     closing.quitAfterDiscard=NO;
+    for(NSNumber *online in @[@NO,@YES]){
+        NSString *pendingID=NSUUID.UUID.UUIDString;
+        NSDictionary *pending=@{@"preparation_id":pendingID,@"online":online};
+        require([closing handlePendingUpdate:@{@"manager_ready":online,@"pending_manager_update":pending}] &&
+            [closing.lastArguments isEqual:@[online.boolValue ? @"manager-online-cancel" : @"manager-cancel",@"--preparation",pendingID]] &&
+            closing.retryRelocation!=online.boolValue,@"discard must target the pending stage before restarting inspection or installation");
+    }
     [closing discardManagerPreparation:review online:NO];
     require([closing.lastArguments isEqual:@[@"manager-cancel",@"--preparation",@"saved-id"]] &&
         [closing applicationShouldTerminate:NSApp]==NSTerminateNow,@"offline cancellation must target the local stage");

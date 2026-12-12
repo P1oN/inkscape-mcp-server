@@ -134,7 +134,9 @@ Settings changes preserve the active pair, permanent launcher and component roll
 history. A changed profile invalidates the reviewed settings. Check the installation and
 review again. Use **Check connection…** and **Repair connection…** to inspect a
 problem. If Inkscape moved, select its new location. For a damaged launcher, use
-**Review repair** and check the files before **Repair now**. The current wizard keeps
+**Review repair** and check the files before **Repair now**. If the permanent
+launcher lost its Runtime verification receipt, repair rechecks the signed files
+before recording that verification. The current wizard keeps
 the verified Runtime, instructions, workspace, client registrations, skills and rollback
 record. Reconnect missing workspace volumes first. If Manager cannot verify the installed
 pair, it stops. Older installers can still submit an explicit folder change together
@@ -176,7 +178,11 @@ New component transactions record the instruction source alongside their rollbac
 backup. For old installations with commit hashes as instruction labels, discovery
 examines up to 16 earlier selections. For ambiguous history or a legacy `bundled`
 label of unknown age, automatic updates keep that component. Select a known version
-with `--release` to replace it. Discovery and downloads release the installation lock. Activation acquires it again and verifies the selection, settings and review
+with `--release` to replace it. A missing or unreadable source record cannot establish
+the installed instruction version. Runtime-only updates and rollback can proceed
+when this optional history is missing and the transaction itself is intact.
+Discovery and downloads release the installation lock. Activation acquires it
+again and verifies the selection, both launcher files, settings and review
 before writing. Before first installation, checks use bundled metadata.
 
 Manual **Check updates** remains available before installation. A first-launch offer
@@ -247,6 +253,13 @@ Check `installation`, `clients`, `client_paths`, `skills`, `archive` and the pre
 items. When `can_apply` is true, `inkscape-mcp uninstall --preparation ID` accepts
 the exact `review_id`. Use the same installation directory and client profile for
 both calls. Earlier launchers can act on the first call. Check the launcher version first.
+
+Manager records connected client configuration paths independently of the last settings
+save. If you connected another Codex profile, select that same `CODEX_HOME` and use
+`inkscape-mcp disconnect --client codex` there before removing the installation
+from the remaining profile. A recorded path outside the active profile can stop
+removal. Manager never uses it to edit another profile. Skills in previously
+disconnected profiles remain in place.
 
 Removal moves the installation and unchanged managed skills to a private sibling
 directory and saves the previous client configurations there. Keep this backup private.

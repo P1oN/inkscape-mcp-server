@@ -538,6 +538,40 @@ fn native_signed_manager_replacement_restart_and_recovery() {
         checked: std::cell::Cell::new(false),
         ..concurrent
     };
+    // Simulate a manual replacement at the same path. The prepared online
+    // update cannot activate, but the replacement can discard its exact stage.
+    let abandoned = prepare_online_verified(
+        &root,
+        &old,
+        manifest.clone(),
+        "prerelease",
+        &responsive,
+        &helper,
+    )
+    .unwrap();
+    let pending = load(&root, "manager-prepared.json").unwrap();
+    let saved = root.join("saved-fixture.app");
+    fs::rename(&old, &saved).unwrap();
+    fs::rename(&candidate, &old).unwrap();
+    assert!(verify_prepared(&root, &pending, abandoned["review_id"].as_str().unwrap()).is_err());
+    let discarded = run(Command::new(old.join(release::HELPER))
+        .args([
+            "manager-online-cancel",
+            "--preparation",
+            &pending.id,
+            "--install-dir",
+        ])
+        .arg(&root)
+        .arg("--json"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&discarded).unwrap()["manager_cancelled"],
+        true
+    );
+    assert!(absent(&pending.stage) && absent(&root.join("manager-prepared.json")));
+    assert_eq!(inventory(&old, 128 * 1024 * 1024).unwrap(), manifest.files);
+    fs::rename(&old, &candidate).unwrap();
+    fs::rename(&saved, &old).unwrap();
+    responsive.checked.set(false);
     let prepared = prepare_online_verified(
         &root,
         &old,

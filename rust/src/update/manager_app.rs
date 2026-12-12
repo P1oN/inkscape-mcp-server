@@ -28,6 +28,10 @@ struct Plan {
     after: BTreeMap<String, FileIdentity>,
     #[serde(default)]
     online: Option<Online>,
+    // Only after an explicit cancellation and full stage verification. Omit
+    // this field on all normal plans to preserve existing activation hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retiring: Option<(u64, u64)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -491,6 +495,7 @@ fn prepare_online_verified(
         backup: parent.join(format!(".inkscape-mcp-manager-backup-{id}.app")),
         before: Some(before),
         after: manifest.files.clone(),
+        retiring: None,
         online: Some(Online {
             manifest,
             channel: channel.into(),
@@ -1023,6 +1028,9 @@ fn pending_plan(root: &Path) -> Result<Option<Plan>> {
     cleanup::regular(&record)?;
     let plan: Plan = json(&record)?;
     plan_parent(&plan)?;
+    if plan.retiring.is_some() {
+        return Ok(Some(plan));
+    }
     match fs::symlink_metadata(&plan.stage) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -1037,6 +1045,16 @@ fn pending_message(plan: &Plan) -> String {
     )
 }
 fn load(root: &Path, name: &str) -> Result<Plan> {
+    let plan = checked_plan(root, name)?;
+    if plan.retiring.is_some() {
+        return Err(
+            "Manager cancellation was interrupted. Finish discarding the temporary copy first."
+                .into(),
+        );
+    }
+    Ok(plan)
+}
+fn checked_plan(root: &Path, name: &str) -> Result<Plan> {
     let plan: Plan = json(&root.join(name))?;
     let parent = plan_parent(&plan)?;
     for files in [&plan.after].into_iter().chain(plan.before.as_ref()) {
@@ -1300,6 +1318,7 @@ pub fn prepare(root: &Path) -> Result<Value> {
         backup,
         before,
         after,
+        retiring: None,
         online: None,
     };
     write_json(&root.join("manager-prepared.json"), &plan)?;
@@ -1325,11 +1344,17 @@ fn resume_local(
                 || path.starts_with(&plan.stage)
                 || path.starts_with(&plan.backup)
         })
-        || &plan.before != before
-        || &plan.after != after
         || !absent(&plan.backup)
-        || inventory(&plan.stage, 1024 * 1024 * 1024)? != *after
     {
+        return Err(pending_message(&plan));
+    }
+    // A different DMG can review a discard, never activate the old copy.
+    if plan.retiring.is_some() || &plan.before != before || &plan.after != after {
+        return cleanup::discard_review(root, source, &plan)
+            .map(|pending| json!({"manager_ready":false,"pending_manager_update":pending}))
+            .ok_or_else(|| pending_message(&plan));
+    }
+    if inventory(&plan.stage, 1024 * 1024 * 1024)? != *after {
         return Err(pending_message(&plan));
     }
     verify(&plan.stage)?;
@@ -1626,6 +1651,7 @@ mod tests {
             backup,
             before,
             after,
+            retiring: None,
             online: None,
         };
         write_json(&installation.join("manager-journal.json"), &plan).unwrap();

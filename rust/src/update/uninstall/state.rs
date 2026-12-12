@@ -126,7 +126,7 @@ fn allowed(name: &str, directory: bool) -> bool {
         [
             "backups",
             "legacy-configuration",
-            "clients.json" | "setup.conf" | "sentry.conf",
+            "clients.json" | "client-profiles.json" | "setup.conf" | "sentry.conf",
         ] => !directory,
         ["backups", id, rest @ ..] => {
             uuid::Uuid::parse_str(id).is_ok() && backup_item(rest, directory)

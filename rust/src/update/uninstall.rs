@@ -367,3 +367,25 @@ fn apply_with(
 pub fn apply(root: &Path, review_id: &str) -> Result<Value> {
     apply_with(root, review_id, &clients::inspect)
 }
+
+/// Disconnect only the current profile, keeping other registrations as vetoes.
+pub fn disconnect(root: &Path, name: &str) -> Result<()> {
+    let lock = if !vacant(&root.join("update.lock"))? {
+        Some(Lock::acquire(root)?)
+    } else {
+        None
+    };
+    crate::client_management::disconnect_binding(name, &root.join("bin/inkscape-mcp-launcher"))
+        .map_err(|e| e.to_string())?;
+    if lock.is_some() {
+        let binding = crate::client_management::installation_bindings()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|b| b.name == name)
+            .ok_or("Cannot confirm the disconnected profile.")?;
+        if binding.entry?.is_none() {
+            super::client_profiles::detached(root, &binding.config)?;
+        }
+    }
+    Ok(())
+}

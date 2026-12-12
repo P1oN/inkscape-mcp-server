@@ -342,23 +342,13 @@ fn run(options: &Options) -> Result<Value> {
         _ => {}
     }
     if options.action == "disconnect" {
-        let _lock = if root
-            .join("update.lock")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
-            Some(Lock::acquire(root)?)
-        } else {
-            None
-        };
-        inkscape_mcp_rust::client_management::disconnect_binding(
+        inkscape_mcp_rust::update::uninstall::disconnect(
+            root,
             options
                 .client
                 .as_deref()
                 .ok_or("disconnect requires --client codex|claude")?,
-            &root.join("bin/inkscape-mcp-launcher"),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         return Ok(json!({"disconnected":true,"client_reconnect_required":true}));
     }
     if options.client.is_some() {

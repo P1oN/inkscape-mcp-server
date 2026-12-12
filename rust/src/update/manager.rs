@@ -9,6 +9,25 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+fn migrate_profiles(root: &Path, repo: &Path, launcher: &Path) -> Result<()> {
+    // The launcher acquires update.lock during startup. Reacquire the lock
+    // after its probe, before recording or changing any client registrations.
+    let expected = super::installer::optional(launcher)?.ok_or("missing launcher")?;
+    crate::client_management::probe(
+        &mut std::process::Command::new(launcher),
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| e.to_string())?;
+    let _lock = Lock::acquire(root)?;
+    if super::installer::optional(launcher)? != Some(expected) {
+        return Err("Launcher changed during migration. Review the installation again.".into());
+    }
+    crate::client_management::migrate_bindings(repo, launcher, |config| {
+        super::client_profiles::remember(root, std::iter::once(config))
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
     if !matches!(channel, "stable" | "prerelease") {
         return Err("invalid channel".into());
@@ -30,7 +49,7 @@ pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
         probe(root, &selected.current, &settings)?;
         let launcher = root.join("bin/inkscape-mcp-launcher");
         drop(lock);
-        crate::client_management::migrate_bindings(repo, &launcher).map_err(|e| e.to_string())?;
+        migrate_profiles(root, repo, &launcher)?;
         let mut result = installation_report(root, &selected);
         result["client_reconnect_required"] = json!(true);
         return Ok(result);
@@ -161,7 +180,7 @@ pub fn migrate(root: &Path, repo: &Path, channel: &str) -> Result<Value> {
     write_json(&root.join("settings.json"), &settings)?;
     write_json(&root.join("active.json"), &selector)?;
     drop(lock);
-    crate::client_management::migrate_bindings(repo,&target).map_err(|e|format!("installation staged; client migration failed: {e}; retry binding migration with the client manager"))?;
+    migrate_profiles(root,repo,&target).map_err(|e|format!("installation staged; client migration failed: {e}; retry binding migration with the client manager"))?;
     let mut result = installation_report(root, &selector);
     result["launcher_path"] = json!(target);
     result["cli_path"] = json!(entry);
@@ -449,23 +468,35 @@ pub fn update_reviewed(
     #[derive(serde::Serialize, PartialEq)]
     struct Observations {
         bootstrap: Option<FileIdentity>,
+        binaries: [Option<FileIdentity>; 2],
         launchable: bool,
         manager: Option<FileIdentity>,
         instructions: Option<String>,
     }
     let observations = || -> Result<_> {
+        let [launcher, alias] = BOOTSTRAP_BINARIES;
         Ok(Observations {
             bootstrap: super::installer::optional(&root.join("bootstrap.json"))?,
+            binaries: [
+                super::installer::optional(&root.join(launcher))?,
+                super::installer::optional(&root.join(alias))?,
+            ],
             launchable: bootstrap_executable(root),
             manager: super::installer::optional(&root.join("manager-last.json"))?,
             instructions: match component {
                 Component::Runtime => None,
-                _ => transaction::instruction_release(root, &before)?,
+                _ => transaction::instruction_release(root, &before),
             },
         })
     };
     let observed = observations()?;
-    if !check && !observed.launchable {
+    // Older installations have no bootstrap.json. Still bind both executable
+    // files to the review, and use discovery's full validation when recorded.
+    if !check
+        && (!observed.launchable
+            || observed.bootstrap.is_some()
+                && installation_report(root, &before)["bootstrap_damaged"] == true)
+    {
         return Err("Repair the installed launcher before updating components.".into());
     }
     // Discovery and downloads may take minutes. Keep the old selection usable

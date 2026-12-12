@@ -16,6 +16,13 @@ use std::{
 };
 
 mod history;
+mod receipt;
+mod saved_settings;
+
+/// A committed wizard upgrade has no component transaction in history/.
+pub(super) fn verified_wizard_install(root: &Path, selected: &Selector) -> bool {
+    history::wizard_record(root, selected).is_some()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +102,8 @@ struct RepairReview {
     // Both launcher copies matter even when only one of them will change.
     baseline: BTreeMap<String, Option<(FileIdentity, u32)>>,
     launcher: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<receipt::Review>,
     inkscape: PathBuf,
 }
 
@@ -193,6 +202,9 @@ fn verify_observations(root: &Path, plan: &Prepared) -> Result<()> {
             || !plan.missing_sources.is_empty()
             || repair_baseline(root)? != repair.baseline
             || selector(root)? != plan.selector
+            || (!repair.launcher
+                && receipt::inspect(root, &plan.selector.current)? != repair.receipt)
+            || (repair.launcher && repair.receipt.is_some())
             || plan.changes.iter().any(|change| {
                 change.destination != root.join("settings.json")
                     && !(repair.launcher
@@ -432,7 +444,17 @@ fn inspect_profile(root: &Path, result: &mut Value) -> (Option<Selector>, Option
     result["workspace"] =
         json!(std::env::split_paths(&settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"]).next());
     let launcher = launcher_needs_repair(&result["installed"]);
-    if (launcher || engine.is_none())
+    let receipt = !launcher
+        && match receipt::inspect(root, &selected.current) {
+            Ok(review) => review.is_some(),
+            Err(_) => {
+                result["state"] = json!("damaged");
+                result["repair_kind"] = json!("unavailable");
+                result["diagnostic"] = json!(UNAVAILABLE);
+                return (Some(selected), engine);
+            }
+        };
+    if (launcher || receipt || engine.is_none())
         && let Err(message) = check_repair_workspaces(root, &settings)
     {
         result["state"] = json!("damaged");
@@ -440,8 +462,9 @@ fn inspect_profile(root: &Path, result: &mut Value) -> (Option<Selector>, Option
         result["diagnostic"] = json!(message);
         return (Some(selected), engine);
     }
-    if launcher {
+    if launcher || receipt {
         result["repair_kind"] = json!("launcher");
+        result["repair_receipt"] = json!(receipt);
     } else if engine.is_none() {
         result["repair_kind"] = json!("inkscape");
     }
@@ -1076,6 +1099,9 @@ fn check_retained_pair(root: &Path, selected: &Selector, settings: &Settings) ->
     probe(root, &selected.current, settings)?;
     doctor(root, &selected.current, settings)
 }
+fn review_repair(root: &Path, selected: &Selector, settings: &Settings) -> Result<()> {
+    review_runtime(root, &selected.current, settings)
+}
 
 // Repair deliberately has no path to prepare_bundled, client registration or
 // skill merging. A missing executable is fixed only after an explicit choice.
@@ -1088,8 +1114,14 @@ fn prepare_repair(
     let (selected, mut settings) = verified_profile(root).map_err(|_| UNAVAILABLE)?;
     let installed = installation_report(root, &selected);
     let launcher = launcher_needs_repair(&installed);
+    let receipt = if launcher {
+        None
+    } else {
+        receipt::inspect(root, &selected.current)?
+    };
+    let repair_receipt = receipt.is_some();
     let missing_engine = usable_engine(root, &settings).is_none();
-    if !launcher && !missing_engine {
+    if !launcher && !repair_receipt && !missing_engine {
         return Err("This installation no longer needs repair. Inspect it again.".into());
     }
     let previous = settings.environment.clone();
@@ -1113,9 +1145,6 @@ fn prepare_repair(
     let mut changes = Vec::new();
     if launcher {
         prepare_bootstrap(root, &base, &mut changes, &selected)?;
-        if let Some(previous) = &selected.previous {
-            authorize_candidate(root, previous)?;
-        }
     } else {
         let current = std::env::current_exe().map_err(|e| e.to_string())?;
         let permanent = root.join("bin/inkscape-mcp-launcher");
@@ -1148,6 +1177,7 @@ fn prepare_repair(
         repair: Some(RepairReview {
             baseline,
             launcher,
+            receipt,
             inkscape,
         }),
         observations: BTreeMap::new(),
@@ -1161,7 +1191,8 @@ fn prepare_repair(
     write_json(&root.join("installation-prepared.json"), &plan)?;
     Ok(json!({
         "state": "prepared", "configure_only": false, "repair_only": true,
-        "repair_kind": if launcher { "launcher" } else { "inkscape" },
+        "repair_kind": if launcher || repair_receipt { "launcher" } else { "inkscape" },
+        "repair_receipt":repair_receipt,
         "workspace_changed":workspace_changed, "inkscape_changed":inkscape_changed,
         "skipped_skills": [], "recovery_actions": [], "backup":base, "preparation_id":id,
         "changes":plan.changes.iter().map(|c| &c.destination).collect::<Vec<_>>(),
@@ -1210,7 +1241,7 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
             return Err("Repair requires an existing installation without client, skill or workspace changes.".into());
         }
         let _lock = Lock::acquire(root)?;
-        return prepare_repair(root, &request, check_retained_pair);
+        return prepare_repair(root, &request, review_repair);
     }
     if request.configure_only {
         if request.legacy_source.is_some() || !present(&root.join("active.json")) {
@@ -1235,7 +1266,7 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         && request.expect_installed == Some(true)
         && present(&root.join("active.json"))
     {
-        return prepare_repair(root, &request, check_retained_pair);
+        return prepare_repair(root, &request, review_repair);
     }
     if !request.configure_only {
         recover_locked(root)?;
@@ -1357,7 +1388,9 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
     }
     let selected = if let Some(retained) = &retained {
         let selected = existing.ok_or("Configure requires an existing installation")?;
-        if installation_report(root, &selected)["bootstrap_damaged"] == true {
+        if installation_report(root, &selected)["bootstrap_damaged"] == true
+            || pending_launcher_receipt(root, &selected.current)?.is_some()
+        {
             return Err("The installed launcher needs repair before configuring clients.".into());
         }
         let current = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1738,12 +1771,20 @@ pub fn rollback_if_selected(root: &Path) -> Result<Option<Value>> {
     {
         return Ok(None);
     }
+    let mut later_settings = false;
     for change in &plan.changes {
         if change.state(root)? != ChangeState::Published {
+            if change.destination == root.join("settings.json") {
+                later_settings = true;
+                continue;
+            }
             return Err(
                 "installation changed since wizard upgrade; rollback preserves later edits".into(),
             );
         }
+    }
+    if later_settings {
+        return saved_settings::rollback(root, plan.selector).map(Some);
     }
     check_rollback_launchers(root, &plan, &base)?;
     super::progress::stage(
@@ -1791,7 +1832,7 @@ fn skill_files_changed(plan: &Prepared) -> bool {
     })
 }
 pub fn activate(root: &Path, id: &str) -> Result<Value> {
-    activate_with(root, id, check_retained_pair)
+    activate_with(root, id, review_repair)
 }
 
 fn activate_with(
@@ -1845,11 +1886,26 @@ fn activate_with(
     if !plan.changes_selection(root) && selector(root)? != plan.selector {
         return Err("installation changed after preparation; prepare again".into());
     }
+    let mut repaired_receipt = false;
+    if let Some(repair) = &plan.repair {
+        if repair.launcher {
+            // The replacement is our current bundled helper. Only authorize
+            // its access to the retained runtimes after explicit approval.
+            if let Some(previous) = &plan.selector.previous {
+                authorize_candidate(root, previous)?;
+            }
+            authorize_candidate(root, &plan.selector.current)?;
+        } else if let Some(receipt) = &repair.receipt {
+            receipt.publish(root, &plan.selector.current)?;
+            repaired_receipt = true;
+        }
+    }
     if plan.changes.is_empty() {
+        super::client_profiles::remember(root, plan.observations.keys())?;
         let mut result = installation_report(root, &plan.selector);
-        result["changed"] = json!(false);
+        result["changed"] = json!(repaired_receipt);
         result["state"] = json!("completed");
-        result["client_reconnect_required"] = json!(false);
+        result["client_reconnect_required"] = json!(repaired_receipt);
         result["skill_reload_required"] = json!(false);
         return Ok(result);
     }
@@ -1868,8 +1924,11 @@ fn activate_with(
                 c.published_mode(root),
             )?;
         }
+        super::client_profiles::remember(root, plan.observations.keys())?;
         if plan.changes_selection(root) {
             write_json(&root.join("installation-last.json"), &plan)?;
+        } else if keeping_components && plan.selector.previous.is_some() {
+            saved_settings::record(root, &plan)?;
         }
         fs::remove_file(root.join("installation-journal.json")).map_err(|e| e.to_string())?;
         sync_dir(root)?;
@@ -2240,6 +2299,76 @@ mod tests {
             &inventory(&runtime, 128 * 1024 * 1024).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn missing_or_stale_receipt_needs_explicit_review_and_preserves_the_launcher() {
+        let (_temp, root, request) = repair_fixture();
+        let runtime = root.join("runtime/test");
+        let contents = runtime
+            .join(crate::runtime_layout::RUNTIME_APP)
+            .join("Contents");
+        mkdir(&contents).unwrap();
+        fs::rename(runtime.join("bin"), contents.join("MacOS")).unwrap();
+        fs::rename(
+            runtime.join("libexec/inkscape-mcp"),
+            contents.join("Resources"),
+        )
+        .unwrap();
+        write_json(
+            &contents.join("Resources/package.json"),
+            &json!({"layout":"macos-runtime-app-v2","build_info":{"build_id":"test","revision":"unknown"}}),
+        ).unwrap();
+        fs::remove_file(runtime.join("FILES.json")).unwrap();
+        write_json(
+            &runtime.join("FILES.json"),
+            &inventory(&runtime, 1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        let mut selected = selector(&root).unwrap();
+        selected.current.runtime.launcher_minimum = 2;
+        write_json(&root.join("active.json"), &selected).unwrap();
+        let launcher = fs::read(std::env::current_exe().unwrap()).unwrap();
+        for name in BOOTSTRAP_BINARIES {
+            apply_file(&root.join(name), &launcher, 0o700).unwrap();
+        }
+        write_json(&root.join("bootstrap.json"), &bootstrap_identity(&launcher)).unwrap();
+        let before = repair_baseline(&root).unwrap();
+        let (path, expected) = pending_launcher_receipt(&root, &selected.current)
+            .unwrap()
+            .unwrap();
+        let mut status = json!({});
+        inspect_profile(&root, &mut status);
+        assert_eq!(status["repair_receipt"], true);
+        assert_eq!(status["repair_kind"], "launcher");
+        let review = prepare_repair(&root, &request, synthetic_check).unwrap();
+        assert_eq!(review["repair_receipt"], true);
+        assert_eq!(review["changes"], json!([]));
+        assert!(!path.exists());
+        let id = review["preparation_id"].as_str().unwrap();
+        assert!(activate_with(&root, id, |_, _, _| Err("probe failed".into())).is_err());
+        assert!(!path.exists());
+        mkdir(path.parent().unwrap()).unwrap();
+        write(&path, b"stale identity").unwrap();
+        assert!(activate_with(&root, id, synthetic_check).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"stale identity");
+        let review = prepare_repair(&root, &request, synthetic_check).unwrap();
+        let id = review["preparation_id"].as_str().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"stale identity");
+        let changed = root.join(BOOTSTRAP_BINARIES[1]);
+        apply_file(&changed, b"changed after review", 0o700).unwrap();
+        assert!(activate_with(&root, id, synthetic_check).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"stale identity");
+        apply_file(&changed, &launcher, 0o700).unwrap();
+        let restored = activate_with(&root, id, synthetic_check).unwrap();
+        assert_eq!(restored["changed"], true);
+        assert_eq!(restored["client_reconnect_required"], true);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(repair_baseline(&root).unwrap(), before);
+        assert!(prepare_repair(&root, &request, synthetic_check).is_err());
+        assert!(activate_with(&root, id, synthetic_check).is_err());
+        assert_eq!(fs::read(&path).unwrap(), expected);
     }
 
     #[test]

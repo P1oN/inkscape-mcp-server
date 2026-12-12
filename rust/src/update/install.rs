@@ -240,8 +240,16 @@ fn verify_bundle_signer(path: &Path, metadata: &Value) -> Result<()> {
     Ok(())
 }
 pub fn command(root: &Path, pair: &Pair, settings: &Settings) -> Result<Command> {
+    checked_command(root, pair, settings, false)
+}
+fn checked_command(
+    root: &Path,
+    pair: &Pair,
+    settings: &Settings,
+    verify_signer: bool,
+) -> Result<Command> {
     settings.validate()?;
-    validate_pair_with_signer(root, pair, false)?;
+    validate_pair_with_signer(root, pair, verify_signer)?;
     let mut command = Command::new(crate::runtime_layout::binary(
         &crate::runtime_layout::library(&runtime_path(root, pair)?),
         "inkscape-mcp",
@@ -264,7 +272,17 @@ pub(super) fn authorize_candidate(root: &Path, pair: &Pair) -> Result<()> {
 }
 pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
     authorize_candidate(root, pair)?;
-    let mut version = command(root, pair, settings)?;
+    probe_with(pair, || command(root, pair, settings))
+}
+// Reviewing a missing launcher receipt must not issue it. Each invocation
+// instead verifies the entire selected pair, including its signing team.
+pub(super) fn review_runtime(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+    let checked = || checked_command(root, pair, settings, true);
+    probe_with(pair, checked)?;
+    doctor_with(checked()?)
+}
+fn probe_with(pair: &Pair, checked: impl Fn() -> Result<Command>) -> Result<()> {
+    let mut version = checked()?;
     version.arg("--version");
     let identity: Value = serde_json::from_slice(
         &crate::client_management::bounded_output(&mut version, 8192).map_err(|e| e.to_string())?,
@@ -275,12 +293,14 @@ pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
     {
         return Err("candidate executable identity differs from manifest".into());
     }
-    crate::client_management::probe(&mut command(root, pair, settings)?, Duration::from_secs(30))
+    crate::client_management::probe(&mut checked()?, Duration::from_secs(30))
         .map_err(|e| format!("candidate STDIO/workspace check failed: {e}"))?;
     Ok(())
 }
 pub fn doctor(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
-    let mut candidate = command(root, pair, settings)?;
+    doctor_with(command(root, pair, settings)?)
+}
+fn doctor_with(mut candidate: Command) -> Result<()> {
     candidate.arg("--doctor");
     let bytes =
         crate::client_management::bounded_output(&mut candidate, 128 * 1024).map_err(|e| {
@@ -472,6 +492,27 @@ pub(super) fn check_launcher_receipt(
     }
     expected.actor = actor;
     verify_receipt(root, &pair.runtime, &expected)
+}
+// Only the signed-bundle layout requires receipts. The caller has already
+// verified the selected pair and both permanent launcher copies.
+pub(super) fn pending_launcher_receipt(
+    root: &Path,
+    pair: &Pair,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let runtime = runtime_path(root, pair)?;
+    if !crate::runtime_layout::library(&runtime).ends_with("Contents/Resources") {
+        return Ok(None);
+    }
+    let (_, actor) = installed_bootstrap(root)?.ok_or("missing launcher identity")?;
+    let mut expected = verification_identity(&runtime, &pair.runtime)?;
+    expected.actor = actor;
+    if verify_receipt(root, &pair.runtime, &expected).is_ok() {
+        return Ok(None);
+    }
+    Ok(Some((
+        verification_path(root, &pair.runtime, &expected.actor),
+        serde_json::to_vec_pretty(&expected).map_err(|e| e.to_string())?,
+    )))
 }
 fn installed_bootstrap(root: &Path) -> Result<Option<(PathBuf, FileIdentity)>> {
     let record = root.join("bootstrap.json");

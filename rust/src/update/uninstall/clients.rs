@@ -2,6 +2,7 @@
 use crate::{
     client_management,
     update::{
+        client_profiles::{self, Status},
         install::Settings,
         instructions::{guarded, read},
         manifests::{FileIdentity, Result},
@@ -77,7 +78,6 @@ pub(super) fn inspect_with(
     if home.to_str().is_none()
         || codex_home.to_str().is_none()
         || skills[0] == skills[1]
-        || settings.skills.iter().any(|p| !skills.contains(p))
         || configs
             .iter()
             .chain(&skills)
@@ -99,6 +99,13 @@ pub(super) fn inspect_with(
             return Err(INVALID.into());
         }
     }
+    let durable = client_profiles::recorded(root)?;
+    if durable
+        .iter()
+        .any(|(path, status)| *status == Status::Registered && !configs.contains(path))
+    {
+        return Err(OTHER_PROFILE.into());
+    }
     // Saving a new registration without changing the selected pair leaves the
     // last rollback plan alone. Its profile may appear only in the preparation.
     for record in ["installation-last.json", "installation-prepared.json"] {
@@ -118,6 +125,9 @@ pub(super) fn inspect_with(
             .flatten()
             .map(|(key, _)| key.as_str());
         for path in destinations.chain(observations).map(Path::new) {
+            if durable.get(path) == Some(&Status::Disconnected) {
+                continue;
+            }
             if configs
                 .iter()
                 .any(|p| p.file_name() == path.file_name() && path != p)
@@ -127,6 +137,24 @@ pub(super) fn inspect_with(
         }
     }
     let mut clients = Clients::default();
+    // A previously disconnected profile can still have a saved skill.
+    // Never open it from a different profile, even when it was managed.
+    for skill in settings.skills.iter().filter(|p| !skills.contains(p)) {
+        if !durable.iter().any(|(path, status)| {
+            *status == Status::Disconnected
+                && path.parent().is_some_and(|dir| {
+                    let relative = if path.ends_with(".claude.json") {
+                        ".claude/skills/inkscape-mcp"
+                    } else {
+                        "skills/inkscape-mcp"
+                    };
+                    dir.join(relative) == *skill
+                })
+        }) {
+            return Err(OTHER_PROFILE.into());
+        }
+        clients.preserved.push(skill.clone());
+    }
     for ((name, path), skill) in ["codex", "claude"].into_iter().zip(configs).zip(skills) {
         clients
             .paths
@@ -609,6 +637,50 @@ mod tests {
                 assert!(plan.skills.is_empty(), "{scenario}");
             }
         }
+    }
+
+    #[test]
+    fn a_disconnected_legacy_profile_keeps_its_skill_outside_the_removal_plan() {
+        let mut f = Fixture::new();
+        let other = f.home.join("old-codex");
+        let config = other.join("config.toml");
+        let skill = other.join("skills/inkscape-mcp");
+        let current = f.add_skill();
+        f.settings.skills.push(skill.clone());
+        write_json(
+            &f.root.join("installation-last.json"),
+            &json!({"changes":[{"destination":config}]}),
+        )
+        .unwrap();
+        assert_eq!(f.inspect().err().unwrap(), OTHER_PROFILE);
+        client_profiles::detached(&f.root, &config).unwrap();
+        let plan = f.inspect().unwrap();
+        assert_eq!(plan.skills, vec![current]);
+        assert_eq!(plan.preserved, vec![skill]);
+        assert!(!other.exists());
+        f.settings.skills[1] = f.home.join("unrelated/skills/inkscape-mcp");
+        assert_eq!(f.inspect().err().unwrap(), OTHER_PROFILE);
+    }
+
+    #[test]
+    fn another_profile_save_cannot_hide_a_registration_without_a_skill() {
+        let f = Fixture::new();
+        let other = f.home.join("earlier codex/config.toml");
+        let active = f.codex.join("config.toml");
+        client_profiles::remember(&f.root, std::iter::once(&other)).unwrap();
+        client_profiles::remember(&f.root, std::iter::once(&active)).unwrap();
+        let recent = f.root.join("installation-prepared.json");
+        write_json(
+            &recent,
+            &json!({"observations":{active.to_str().unwrap():null}}),
+        )
+        .unwrap();
+        assert_eq!(f.inspect().err().unwrap(), OTHER_PROFILE);
+        client_profiles::detached(&f.root, &other).unwrap();
+        assert!(f.inspect().is_ok());
+        client_profiles::remember(&f.root, std::iter::once(&other)).unwrap();
+        assert_eq!(f.inspect().err().unwrap(), OTHER_PROFILE);
+        assert!(!other.exists());
     }
 
     #[test]

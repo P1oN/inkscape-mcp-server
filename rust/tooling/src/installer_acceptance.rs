@@ -489,6 +489,63 @@ fn legacy_acceptance(
     )?;
     Ok(())
 }
+fn receipt_acceptance(launcher: &Path, home: &Path, root: &Path, request: &Value) -> Result<()> {
+    let active = json(&root.join("active.json"))?;
+    let build = active["current"]["runtime"]["build_id"]
+        .as_str()
+        .ok_or("missing build")?;
+    if !inkscape_mcp_rust::runtime_layout::library(&root.join("runtime").join(build))
+        .ends_with("Contents/Resources")
+    {
+        return Ok(());
+    }
+    let bootstrap = json(&root.join("bootstrap.json"))?;
+    let actor = bootstrap["executable"]["sha256"]
+        .as_str()
+        .ok_or("missing launcher")?;
+    let receipt = root
+        .join("runtime-verification")
+        .join(build)
+        .join(format!("{actor}.json"));
+    let original = fs::read(&receipt)?;
+    fs::remove_file(&receipt)?;
+    let mut repair = request.clone();
+    repair["expect_installed"] = json!(true);
+    repair["repair_only"] = json!(true);
+    repair["clients"] = json!([]);
+    repair["install_skills"] = json!(false);
+    let inspect = || invoke(launcher, home, root, &["install-inspect"], None);
+    ensure(
+        inspect()?["repair_receipt"] == true,
+        "missing launcher receipt was not detected",
+    )?;
+    let review = invoke(launcher, home, root, &["install-prepare"], Some(&repair))?;
+    ensure(
+        review["repair_receipt"] == true && !receipt.exists(),
+        "review authorized a launcher before confirmation",
+    )?;
+    let result = invoke(
+        launcher,
+        home,
+        root,
+        &[
+            "install-activate",
+            "--preparation",
+            review["preparation_id"].as_str().unwrap(),
+        ],
+        None,
+    )?;
+    ensure(
+        result["changed"] == true
+            && fs::read(&receipt)? == original
+            && json(&root.join("active.json"))? == active
+            && json(&root.join("bootstrap.json"))? == bootstrap
+            && inspect()?["repair_kind"].is_null(),
+        "receipt repair changed the selected components or failed to restore authorization",
+    )?;
+    refuse(launcher, home, root, &repair, "no longer needs repair")
+}
+
 // Use the installed launcher as a new client would. Neither the offline bundle
 // nor changes to the saved rollback pair are needed for a workspace edit.
 fn settings_acceptance(
@@ -501,6 +558,7 @@ fn settings_acceptance(
     let workspace = output.join("changed drawings");
     fs::create_dir(&workspace)?;
     let settings = root.join("settings.json");
+    let wizard_settings = fs::read(&settings)?;
     let mut profile = json(&settings)?;
     let second = output.join("additional drawings");
     profile["environment"]["INKSCAPE_MCP_WORKSPACE_ROOTS"] = json!(
@@ -617,10 +675,16 @@ fn settings_acceptance(
         "settings or same-version repair replaced the component rollback record",
     )?;
     let previous = json(&root.join("active.json"))?["previous"]["instructions"]["version"].clone();
+    let saved = fs::read(&settings)?;
+    ensure(
+        saved != wizard_settings,
+        "settings fixture lost the post-upgrade edit",
+    )?;
     let restored = call(&["rollback"], None)?;
     ensure(
         previous.is_string()
             && restored["instructions_version"] == previous
+            && fs::read(&settings)? == saved
             && fs::metadata(&entry)?.permissions().mode() & 0o100 != 0
             && call(&["install-inspect"], None)?["workspace"] == request["workspace"],
         "rollback undid the repair instead of restoring the previous instructions",
@@ -878,6 +942,7 @@ pub fn run(args: &Args) -> Result<()> {
             && inspected["installed"]["launcher_build"] == activated["launcher_build"],
         "reopened state differs",
     )?;
+    receipt_acceptance(&launcher, &home, &root, &request)?;
     // A native picker displays one existing root while upgrades retain every saved root.
     let settings_path = root.join("settings.json");
     let saved_settings = fs::read(&settings_path)?;
@@ -1019,7 +1084,17 @@ pub fn run(args: &Args) -> Result<()> {
     write_json(&instruction_dir.join("manifest.json"), &json!(relabeled))?;
     retry["install_skills"] = json!(false);
     retry["channel"] = json!("stable");
+    // A supported compact settings file must be rewritten by this wizard
+    // upgrade. The later settings acceptance then exercises a real conflict.
+    fs::write(&settings_path, serde_json::to_vec(&json(&settings_path)?)?)?;
     let prepared = invoke(&launcher, &home, &root, &["install-prepare"], Some(&retry))?;
+    ensure(
+        prepared["changes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(settings_path)),
+        "wizard retry did not include the settings change",
+    )?;
     invoke(
         &launcher,
         &home,

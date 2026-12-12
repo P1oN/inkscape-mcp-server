@@ -678,11 +678,19 @@ pub fn cli() {
 }
 
 /// Validate a permanent launcher before any one-time client binding change.
-pub fn migrate_bindings(repo: &Path, launcher: &Path) -> Result<()> {
-    probe(&mut Command::new(launcher), REQUEST_TIMEOUT)?;
-    migrate_recorded_bindings(repo, &Profiles::environment()?, launcher)
+pub(crate) fn migrate_bindings(
+    repo: &Path,
+    launcher: &Path,
+    remember: impl FnMut(&PathBuf) -> std::result::Result<(), String>,
+) -> Result<()> {
+    migrate_recorded_bindings(repo, &Profiles::environment()?, launcher, remember)
 }
-fn migrate_recorded_bindings(repo: &Path, profiles: &Profiles, launcher: &Path) -> Result<()> {
+fn migrate_recorded_bindings(
+    repo: &Path,
+    profiles: &Profiles,
+    launcher: &Path,
+    mut remember: impl FnMut(&PathBuf) -> std::result::Result<(), String>,
+) -> Result<()> {
     let (_, clients) = records(repo)?;
     for name in &clients {
         let client = Client::parse(name)?;
@@ -697,6 +705,7 @@ fn migrate_recorded_bindings(repo: &Path, profiles: &Profiles, launcher: &Path) 
         let client = Client::parse(&client)?;
 
         if entry(profiles, client, launcher, false)?.is_some() {
+            remember(&profiles.config(client))?;
             upgrade_registration(profiles, client, launcher)?;
         }
     }
@@ -919,7 +928,8 @@ mod tests {
             let (record, _) = records(&repo).unwrap();
             save_clients(&record, &[client.name().into()]).unwrap();
             let launcher = repo.join("permanent-launcher");
-            migrate_recorded_bindings(&repo, &profiles, &launcher).unwrap();
+            migrate_recorded_bindings(&repo, &profiles, &launcher, |_| panic!("absent profile"))
+                .unwrap();
             assert!(!profiles.config(client).exists());
             let unrelated = if client == Client::Codex {
                 "# preferences\nmodel = 'kept'\n[mcp_servers.other]\ncommand = 'keep'\n"
@@ -927,14 +937,31 @@ mod tests {
                 r#"{"preference":true,"mcpServers":{"other":{"command":"keep"}}}"#
             };
             fs::write(profiles.config(client), unrelated).unwrap();
-            migrate_recorded_bindings(&repo, &profiles, &launcher).unwrap();
+            migrate_recorded_bindings(&repo, &profiles, &launcher, |_| panic!("unrelated profile"))
+                .unwrap();
             assert_eq!(
                 fs::read_to_string(profiles.config(client)).unwrap(),
                 unrelated
             );
             let old = repo.join("run-mcp.sh");
             upgrade_registration(&profiles, client, &old).unwrap();
-            migrate_recorded_bindings(&repo, &profiles, &launcher).unwrap();
+            assert!(
+                migrate_recorded_bindings(&repo, &profiles, &launcher, |_| Err(
+                    "registry unavailable".into()
+                ))
+                .is_err()
+            );
+            assert_eq!(
+                entry(&profiles, client, &old, true).unwrap().unwrap()["command"],
+                old.to_str().unwrap()
+            );
+            let mut recorded = Vec::new();
+            migrate_recorded_bindings(&repo, &profiles, &launcher, |path| {
+                recorded.push(path.clone());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(recorded, vec![profiles.config(client)]);
             assert_eq!(
                 entry(&profiles, client, &launcher, true).unwrap().unwrap()["command"],
                 launcher.to_str().unwrap()

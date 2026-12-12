@@ -148,7 +148,7 @@ fn matches_selection(record: &Selector, selected: &Selector) -> bool {
         && record.previous == selected.previous
 }
 
-fn wizard_record(root: &Path, selected: &Selector) -> Option<u64> {
+pub(super) fn wizard_record(root: &Path, selected: &Selector) -> Option<u64> {
     let (bytes, when) = record(&root.join("installation-last.json"), RECORD_BYTES)?;
     let plan: Prepared = serde_json::from_slice(&bytes).ok()?;
     let change = plan.changes.last()?;

@@ -11,7 +11,7 @@
     return identifier;
 }
 - (void)helperLaunchFailed:(NSString *)message manager:(BOOL)manager removal:(BOOL)removal {
-    self.quitAfterDiscard=NO;self.discardFailure=nil;self.discardingAtStartup=NO;
+    self.quitAfterDiscard=NO;self.discardFailure=nil;self.discardingAtStartup=NO;self.retryRelocation=NO;
     if(removal)[self removalFailed:message];
     else if(manager)[self failManagerUpdate:message];
     else [self setPhase:@"failed" message:message];
