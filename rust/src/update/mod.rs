@@ -11,6 +11,7 @@ pub mod manager_release;
 pub mod manifests;
 pub mod storage;
 pub mod transaction;
+pub mod uninstall;
 
 mod ownership;
 mod progress;
