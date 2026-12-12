@@ -564,6 +564,10 @@ pub fn update_reviewed(
         super::archive::extract(&archive, stage, Path::new("inkscape-mcp-macos-arm64"))
             .map_err(|e| e.to_string())?;
         stage_runtime(root, &stage.join("inkscape-mcp-macos-arm64"), &pair.runtime)?;
+    } else {
+        // A separately installed Manager may be using this retained runtime for
+        // the first time. Its own receipt is required before doctor can run.
+        authorize_candidate(root, &pair)?;
     }
     eprintln!("Checking candidate STDIO/workspace and preparing skill merges…");
     let after = Selector {

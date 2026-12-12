@@ -321,6 +321,45 @@ pub fn run(args: &Args) -> Result<()> {
             )
             .map_err(|e| e.to_string())?;
             runtime_exercised |= runtime_expected;
+            if runtime_expected
+                && matches!(component, Component::Runtime)
+                && args.flag("--runtime-package")
+            {
+                // Simulate a different signed Manager on an isolated copy. Keep
+                // the launcher's proof and remove only the test helper's receipt.
+                let scratch = tempfile::tempdir()?;
+                let isolated = scratch.path().canonicalize()?.join("installation");
+                copy_tree(&installation, &isolated)?;
+                let mut local = settings.clone();
+                local.skills.clear();
+                storage::write_json(&isolated.join("settings.json"), &local)?;
+                let receipt = isolated
+                    .join("runtime-verification")
+                    .join(&active.current.runtime.build_id)
+                    .join(format!(
+                        "{}.json",
+                        crate::common::hash(&std::env::current_exe()?)?
+                    ));
+                fs::remove_file(&receipt)?;
+                let result = manager::update(
+                    &isolated,
+                    &transport,
+                    Component::Instructions,
+                    false,
+                    Some("prerelease"),
+                    None,
+                    15,
+                )?;
+                let selected = inkscape_mcp_rust::update::install::selector(&isolated)?;
+                ensure(
+                    result["changed"] == true
+                        && receipt.is_file()
+                        && selected.current.runtime == active.current.runtime
+                        && selected.current.instructions == release.instructions,
+                    "instructions-only update did not authorize the retained signed runtime",
+                )?;
+                write_json(&out.join("retained-runtime.json"), &result)?;
+            }
             if updated["changed"] == true {
                 transaction::rollback(&installation, &settings)?;
             }

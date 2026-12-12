@@ -254,7 +254,7 @@ pub fn command(root: &Path, pair: &Pair, settings: &Settings) -> Result<Command>
     );
     Ok(command)
 }
-pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+pub(super) fn authorize_candidate(root: &Path, pair: &Pair) -> Result<()> {
     // Activation/acceptance may be performed by a different signed helper. Verify
     // it here, outside normal startup, before issuing a receipt for its own bytes.
     let path = runtime_path(root, pair)?;
@@ -262,6 +262,10 @@ pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
         validate_pair(root, pair)?;
         record_runtime_verification(root, &path, &pair.runtime)?;
     }
+    Ok(())
+}
+pub fn probe(root: &Path, pair: &Pair, settings: &Settings) -> Result<()> {
+    authorize_candidate(root, pair)?;
     let mut version = command(root, pair, settings)?;
     version.arg("--version");
     let identity: Value = serde_json::from_slice(
