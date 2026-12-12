@@ -397,6 +397,7 @@ fn prepare_online_verified(
     let observed = observations(root)?;
     // Network, code-signing and stage fsync must not starve offline MCP launches.
     // The app lock still serializes competing preparations of this destination.
+    let _staging_lock = Lock::staging(root)?;
     drop(lock);
     // A broken/incomplete installation must not prevent updating Manager. Review
     // distinguishes its preserved state from a verified working baseline.
@@ -1665,7 +1666,7 @@ mod tests {
         (temp, root, plan)
     }
     #[test]
-    fn a_recovered_review_needs_a_new_prepared_receipt_before_cancellation() {
+    fn reopening_a_recovered_review_marks_the_new_prepared_receipt() {
         let (_temp, root, plan) = coordinated_fixture();
         let path = root.join("manager-outcome.json");
         mark_prepared(&root, &plan).unwrap();

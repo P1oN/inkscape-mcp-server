@@ -183,6 +183,7 @@ fn review_with(
     root: &Path,
     inspect: &impl Fn(&Path, &Settings) -> Result<Clients>,
 ) -> Result<Value> {
+    let _staging = Lock::staging(root)?;
     if !vacant(&root.join(recovery::JOURNAL))? {
         return recovery::review(root, inspect);
     }
@@ -346,6 +347,7 @@ fn apply_with(
     }
     state::check_lock(root)?;
     let _lock = Lock::for_removal(root, std::time::Duration::ZERO)?;
+    let _staging = Lock::staging(root)?;
     if !vacant(&root.join(recovery::JOURNAL))? {
         return recovery::apply(root, review_id, inspect);
     }

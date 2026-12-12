@@ -254,13 +254,16 @@ fn cancellation_receipts(root: &Path, plan: &Plan) -> Result<()> {
             regular(receipt)?;
         }
     }
-    // An online rollback can be reviewed again. Its signed stage may be
-    // discarded only after a fresh, matching prepared outcome below.
-    let recovered = !absent(&recovery)
-        && json::<Value>(&recovery)?["preparation_id"]
-            .as_str()
-            .ok_or(CHANGED)?
-            == id;
+    let recovered = if absent(&recovery) {
+        false
+    } else {
+        let receipt = json::<Value>(&recovery)?;
+        let restored = receipt["preparation_id"].as_str().ok_or(CHANGED)?;
+        if receipt != json!({"state":"recovered","preparation_id":restored}) {
+            return Err(CHANGED.into());
+        }
+        restored == id
+    };
     if plan.online.is_none() && recovered
         || !absent(&root.join("manager-last.json")) && load(root, "manager-last.json")?.id == id
     {
@@ -268,8 +271,17 @@ fn cancellation_receipts(root: &Path, plan: &Plan) -> Result<()> {
     }
     if let Some(online) = &plan.online {
         regular(&root.join("manager-outcome.json"))?;
+        let outcome = json::<Value>(&root.join("manager-outcome.json"))?;
+        // A failed handoff can replace the original prepared receipt. If the
+        // coordinator died during recovery it can also leave that receipt in
+        // place. Neither outcome authorizes activation. Cancellation still
+        // requires the signed stage and the unchanged, restored target.
+        let failed = outcome["error"].is_string()
+            && outcome == json!({"error":outcome["error"],"preparation_id":id});
         if online.profile != profile()?
-            || json::<Value>(&root.join("manager-outcome.json"))? != prepared_receipt(id, recovered)
+            || !(failed
+                || outcome == prepared_receipt(id, false)
+                || recovered && outcome == prepared_receipt(id, true))
         {
             return Err(CHANGED.into());
         }

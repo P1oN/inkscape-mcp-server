@@ -81,6 +81,12 @@ impl Lock {
         let path = root.join("update.lock");
         Self::at(&path, timeout)
     }
+    // Keep a Manager download and removal of the same installation mutually
+    // exclusive while the ordinary launch lock is free for offline clients.
+    pub(super) fn staging(root: &Path) -> Result<Self> {
+        guarded(root)?;
+        Self::manager(root)
+    }
     pub(super) fn manager(parent: &Path) -> Result<Self> {
         super::manager_app::destination_parent(parent)?;
         // Lock the existing directory inode, not a private file in the shared

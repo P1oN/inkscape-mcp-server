@@ -448,6 +448,20 @@ fn interrupted(f: &Fixture, boundary: usize) -> Value {
 }
 
 #[test]
+fn manager_download_excludes_removal_but_keeps_offline_launch_available() {
+    let f = Fixture::new();
+    let review = f.review().unwrap();
+    let before = inventory(&f.home, 8 * 1024 * 1024).unwrap();
+    let downloading = Lock::staging(&f.root).unwrap();
+    drop(Lock::acquire(&f.root).unwrap());
+    assert!(f.review().is_err());
+    assert!(f.apply(&review).is_err());
+    assert_eq!(before, inventory(&f.home, 8 * 1024 * 1024).unwrap());
+    drop(downloading);
+    assert_eq!(f.review().unwrap()["review_id"], review["review_id"]);
+}
+
+#[test]
 fn each_interrupted_removal_boundary_requires_a_separate_recovery_review() {
     for boundary in 0..=3 {
         let f = Fixture::new();

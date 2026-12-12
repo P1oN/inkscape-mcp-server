@@ -265,7 +265,27 @@ fn installed_manager_can_offer_discard_without_looking_up_the_latest_release() {
         &json!({"state":"recovered","preparation_id":plan.id}),
     )
     .unwrap();
+    // Recovery may finish before the coordinator records its final error.
+    assert_eq!(
+        pending_update_from(&root, &plan.source, &plan),
+        Some(expected.clone())
+    );
+    let outcome = root.join("manager-outcome.json");
+    write_json(
+        &outcome,
+        &json!({"error":"restart failed","preparation_id":"other"}),
+    )
+    .unwrap();
     assert!(pending_update_from(&root, &plan.source, &plan).is_none());
+    write_json(
+        &outcome,
+        &json!({"error":"restart failed","preparation_id":plan.id}),
+    )
+    .unwrap();
+    assert_eq!(
+        pending_update_from(&root, &plan.source, &plan),
+        Some(expected.clone())
+    );
     mark_prepared(&root, &plan).unwrap();
     assert_eq!(
         pending_update_from(&root, &plan.source, &plan),
