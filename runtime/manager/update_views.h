@@ -17,15 +17,31 @@
     // Keep native contrast for inactive, high-contrast and dark appearances.
     button.alignment=NSTextAlignmentCenter;
 }
+- (NSColor *)versionsActionColor:(BOOL)destructive {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance){
+        BOOL dark=[[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+        if(destructive)return dark ? [NSColor colorWithSRGBRed:1 green:0.49 blue:0.47 alpha:1] : [NSColor colorWithSRGBRed:0.71 green:0.10 blue:0.12 alpha:1];
+        return dark ? [NSColor colorWithSRGBRed:0.72 green:0.66 blue:1 alpha:1] : [NSColor colorWithSRGBRed:0.37 green:0.27 blue:0.81 alpha:1];
+    }];
+}
 - (void)refreshManagerControls {
     BOOL idle=!self.running;
     self.pageSecondary.enabled=idle;
     self.pageManagerAction.enabled=idle && !self.managerCheckTask && !self.checkTask && !self.managerReview;
     self.pagePrimary.enabled=idle && ![@[@"preparing",@"handoff"] containsObject:self.managerPage ?: @""];
-    if([self.managerPage isEqual:@"versions"])self.pageSecondary.enabled=self.rollbackButton.enabled;
+    if([self.managerPage isEqual:@"versions"]){
+        self.pageManagerAction.enabled=idle;
+        self.pageSecondary.enabled=idle && self.rollbackButton.enabled;
+        self.uninstallButton.hidden=!self.hasInstallation;
+        self.uninstallButton.enabled=idle && self.inspected && self.hasInstallation && !self.legacySource &&
+            !self.recoveryRequired && !self.managerReview && !self.preparation && !self.diagnosticTask;
+    }
     if([self.managerPage isEqual:@"settings"])self.pageSecondary.enabled=idle && self.inspected && !self.diagnosticTask;
 }
-- (void)showManagerPage:(NSString *)page {self.managerPage=page;[self renderManagerPage];}
+- (void)showManagerPage:(NSString *)page {
+    if(![page isEqual:@"versions"])self.componentsExpanded=NO;
+    self.managerPage=page;[self renderManagerPage];
+}
 - (void)showSettings:(id)sender {if(!self.running && !self.managerReview)[self showManagerPage:@"settings"];}
 - (void)backToConnection:(id)sender {if(!self.running && !self.managerReview)[self showManagerPage:nil];}
 - (void)backToSettings:(id)sender {
@@ -39,9 +55,19 @@
 }
 - (void)cancelManagerReview:(id)sender {
     if(self.running || !self.managerReview || self.detailsWindow)return;
+    NSDictionary *review=self.managerReview;
     self.managerReview=nil;
-    // Context changes invalidate Review before this action can run. A new preparation
-    // still rechecks metadata, destination and bytes; cancellation never activates it.
+    [self discardManagerPreparation:review online:YES];
+}
+- (void)discardManagerPreparation:(NSDictionary *)review online:(BOOL)online {
+    NSString *token=review[@"preparation_id"];
+    if(![token isKindOfClass:NSString.class] || !token.length){
+        self.quitAfterDiscard=NO;
+        [self failManagerUpdate:@"Manager couldn’t identify the temporary copy. No installation was started."];return;
+    }
+    [self run:@[online ? @"manager-online-cancel" : @"manager-cancel",@"--preparation",token] request:nil];
+}
+- (void)finishCancelledReview {
     self.managerOffer=self.reviewOffer;self.reviewOffer=nil;
     self.managerCheckResult=self.managerOffer ? @{@"manager_update_available":@YES,@"manager_available":self.managerOffer} : nil;
     self.managerAvailable.stringValue=self.managerOffer ? [NSString stringWithFormat:@"Manager %@ is available. Review the verified download before restarting.",self.managerOffer[@"tag"]] : @"Check Manager updates to review another candidate.";
@@ -92,21 +118,38 @@
     [self.window beginSheet:sheet completionHandler:nil];
 }
 - (void)closeExactChanges:(id)sender {[self.window endSheet:self.detailsWindow];self.detailsWindow=nil;}
+- (NSStackView *)versionsFooter {
+    self.uninstallButton=[self pageButton:@"Uninstall…" action:@selector(uninstallConnection:)];
+    self.uninstallButton.identifier=@"uninstall-connection";
+    self.uninstallButton.hasDestructiveAction=YES;
+    self.uninstallButton.accessibilityHelp=@"Review the connection, client settings and skills before removing them.";
+    self.uninstallButton.attributedTitle=[[NSAttributedString alloc] initWithString:self.uninstallButton.title attributes:@{NSForegroundColorAttributeName:[self versionsActionColor:YES],NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}];
+    self.pagePrimary.keyEquivalent=@"\033";
+    self.pagePrimary.bordered=NO;self.uninstallButton.controlSize=NSControlSizeLarge;
+    [self.pagePrimary.heightAnchor constraintEqualToConstant:32].active=YES;
+    [self.uninstallButton.widthAnchor constraintGreaterThanOrEqualToConstant:112].active=YES;
+    [self.pagePrimary.widthAnchor constraintGreaterThanOrEqualToConstant:98].active=YES;
+    NSStackView *actions=managerStack(@[self.uninstallButton,managerSpacer(),self.pagePrimary],NSUserInterfaceLayoutOrientationHorizontal,16);
+    NSBox *line=[NSBox new];line.boxType=NSBoxSeparator;
+    NSStackView *footer=managerStack(@[line,actions],NSUserInterfaceLayoutOrientationVertical,22);
+    managerFill(line,footer);managerFill(actions,footer);
+    return footer;
+}
 - (void)renderManagerPage {
     BOOL visible=self.managerPage!=nil;self.managerPanel.hidden=!visible;self.connectionScroll.hidden=visible;self.connectionStatus.hidden=visible;self.connectionActions.hidden=visible;
-    for(NSView *view in self.managerPanel.subviews.copy)[view removeFromSuperview];self.pagePrimary=nil;self.pageSecondary=nil;self.pageManagerAction=nil;self.pageProgress=nil;
+    for(NSView *view in self.managerPanel.subviews.copy)[view removeFromSuperview];self.pagePrimary=nil;self.pageSecondary=nil;self.pageManagerAction=nil;self.pageProgress=nil;self.uninstallButton=nil;
     if(!visible){self.summary.stringValue=self.hasInstallation ? @"Your local SVG connection" : @"Connect your SVG workspace to your AI tools.";return;}
     if([self.managerPage isEqual:@"settings"]){[self renderUpdatesHome];return;}
     NSString *page=self.managerPage;BOOL versions=[page isEqual:@"versions"],review=[page isEqual:@"review"],preparing=[page isEqual:@"preparing"],handoff=[page isEqual:@"handoff"],recovery=[page isEqual:@"recovery"];
-    self.summary.stringValue = versions ? @"Your local SVG connection" : review ? @"Review the application and launcher update together" : preparing ? @"Preparing a candidate; installed files are unchanged" : handoff ? @"The reviewed update is being handed off" : recovery ? @"An interrupted Manager update needs attention" : @"Update stopped before completion";
+    self.summary.stringValue = versions ? @"Software updates" : review ? @"Review the application and launcher update together" : preparing ? @"Preparing a candidate; installed files are unchanged" : handoff ? @"The reviewed update is being handed off" : recovery ? @"An interrupted Manager update needs attention" : @"Update stopped before completion";
     NSString *heading = versions ? @"Versions and history" : review ? [NSString stringWithFormat:@"Update Manager to %@?",self.managerReview[@"target_manager"][@"tag"]] : preparing ? @"Preparing the Manager update" : handoff ? @"Restarting Manager to finish" : recovery ? @"The Manager update needs recovery" : @"Manager cannot update this copy";
-    NSString *subtitle = versions ? @"Installed versions and the latest check for your selected channel." : review ? @"Only Manager will restart. Existing MCP sessions keep running." : preparing ? @"Download and verification must finish before you can confirm." : handoff ? @"This window will close briefly. The updated Manager will reopen." : recovery ? @"The updater could not confirm the new Manager starting successfully." : @"Review the failure below before trying again.";
-    NSStackView *body=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,20);body.translatesAutoresizingMaskIntoConstraints=NO;
-    NSTextField *title=managerLabel(heading,24,NSColor.labelColor);title.font=[NSFont systemFontOfSize:24 weight:NSFontWeightSemibold];[self addUpdateView:title to:body];[self addUpdateView:[self updateParagraph:subtitle] to:body];
+    NSString *subtitle = versions ? nil : review ? @"Only Manager will restart. Existing MCP sessions keep running." : preparing ? @"Download and verification must finish before you can confirm." : handoff ? @"This window will close briefly. The updated Manager will reopen." : recovery ? @"The updater could not confirm the new Manager starting successfully." : @"Review the failure below before trying again.";
+    NSStackView *body=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,versions ? 12 : 20);body.translatesAutoresizingMaskIntoConstraints=NO;
+    NSTextField *title=managerLabel(heading,24,NSColor.labelColor);title.font=[NSFont systemFontOfSize:24 weight:NSFontWeightSemibold];[self addUpdateView:title to:body];
+    if(subtitle)[self addUpdateView:[self updateParagraph:subtitle] to:body];
     NSString *footerTitle=nil,*footerDetail=nil,*primary=nil;SEL action=NULL;
     if(versions){
         [self addUpdateView:[self versionsAndHistory] to:body];
-        footerTitle=@"Roll back components";footerDetail=@"Restoring may also change client settings and skills.";
         primary=@"Back";action=@selector(backToSettings:);
     }else if(review){
         NSDictionary *r=self.managerReview,*target=r[@"target_manager"],*old=r[@"installed_manager"],*bootstrap=r[@"installed_bootstrap"];
@@ -139,14 +182,21 @@ NSString *launcherChange=[r[@"bootstrap_changes"] count] ? [NSString stringWithF
     NSScrollView *scroll=[NSScrollView new];scroll.drawsBackground=NO;scroll.hasVerticalScroller=YES;scroll.autohidesScrollers=YES;scroll.translatesAutoresizingMaskIntoConstraints=NO;[self.managerPanel addSubview:scroll];
     NSView *document=[ManagerDocumentView new];document.translatesAutoresizingMaskIntoConstraints=NO;scroll.documentView=document;[document addSubview:body];
     [NSLayoutConstraint activateConstraints:@[[document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],[body.topAnchor constraintEqualToAnchor:document.topAnchor],[body.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],[body.trailingAnchor constraintEqualToAnchor:document.trailingAnchor],[body.bottomAnchor constraintEqualToAnchor:document.bottomAnchor]]];
-    NSTextField *footerHeading=managerLabel(footerTitle,13,NSColor.labelColor);NSView *footerText=[self updateParagraph:footerDetail];NSStackView *footerCopy=managerStack(@[footerHeading,footerText],NSUserInterfaceLayoutOrientationVertical,10);managerFill(footerText,footerCopy);
-    self.pagePrimary=[self pageButton:primary action:action];self.pagePrimary.keyEquivalent=review ? @"\r" : @"";[self stylePrimary:self.pagePrimary];
-    NSMutableArray *controls=[NSMutableArray arrayWithObject:self.pagePrimary];
-    if(versions || review){self.pageSecondary=[self pageButton:review ? @"Cancel" : @"Roll back components…" action:review ? @selector(cancelManagerReview:) : @selector(rollbackFromSettings:)];[controls insertObject:self.pageSecondary atIndex:0];}
-    else if(recovery){self.pageSecondary=[self pageButton:@"Back to connection" action:@selector(backToConnection:)];[controls insertObject:self.pageSecondary atIndex:0];}
-    else if([page isEqual:@"error"]){self.pageSecondary=[self pageButton:@"Retry inspection" action:@selector(retryManagerInspection:)];[controls insertObject:self.pageSecondary atIndex:0];}
-    NSStackView *actions=managerStack(controls,NSUserInterfaceLayoutOrientationHorizontal,12);
-    NSStackView *footer=managerStack(@[footerCopy,managerSpacer(),actions],NSUserInterfaceLayoutOrientationHorizontal,16);footer.translatesAutoresizingMaskIntoConstraints=NO;[self.managerPanel addSubview:footer];
+    self.pagePrimary=versions ? [ManagerUpdateButton buttonWithTitle:primary target:self action:action] : [self pageButton:primary action:action];
+    self.pagePrimary.keyEquivalent=review ? @"\r" : @"";[self stylePrimary:self.pagePrimary];
+    NSStackView *footer;
+    if(versions){
+        footer=[self versionsFooter];
+    }else{
+        NSTextField *footerHeading=managerLabel(footerTitle,13,NSColor.labelColor);NSView *footerText=[self updateParagraph:footerDetail];NSStackView *footerCopy=managerStack(@[footerHeading,footerText],NSUserInterfaceLayoutOrientationVertical,10);managerFill(footerText,footerCopy);
+        NSMutableArray *controls=[NSMutableArray arrayWithObject:self.pagePrimary];
+        if(review){self.pageSecondary=[self pageButton:@"Cancel" action:@selector(cancelManagerReview:)];[controls insertObject:self.pageSecondary atIndex:0];}
+        else if(recovery){self.pageSecondary=[self pageButton:@"Back to connection" action:@selector(backToConnection:)];[controls insertObject:self.pageSecondary atIndex:0];}
+        else if([page isEqual:@"error"]){self.pageSecondary=[self pageButton:@"Retry inspection" action:@selector(retryManagerInspection:)];[controls insertObject:self.pageSecondary atIndex:0];}
+        NSStackView *actions=managerStack(controls,NSUserInterfaceLayoutOrientationHorizontal,12);
+        footer=managerStack(@[footerCopy,managerSpacer(),actions],NSUserInterfaceLayoutOrientationHorizontal,16);
+    }
+    footer.translatesAutoresizingMaskIntoConstraints=NO;[self.managerPanel addSubview:footer];
     [NSLayoutConstraint activateConstraints:@[[scroll.topAnchor constraintEqualToAnchor:self.managerPanel.topAnchor],[scroll.leadingAnchor constraintEqualToAnchor:self.managerPanel.leadingAnchor],[scroll.trailingAnchor constraintEqualToAnchor:self.managerPanel.trailingAnchor],[scroll.bottomAnchor constraintEqualToAnchor:footer.topAnchor constant:-24],[footer.leadingAnchor constraintEqualToAnchor:self.managerPanel.leadingAnchor],[footer.trailingAnchor constraintEqualToAnchor:self.managerPanel.trailingAnchor],[footer.bottomAnchor constraintEqualToAnchor:self.managerPanel.bottomAnchor]]];
     [self refreshControls];
 }

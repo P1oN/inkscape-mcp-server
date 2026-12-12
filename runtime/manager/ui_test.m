@@ -8,12 +8,14 @@
 @property NSDictionary *lastRequest;
 @property NSUInteger checksStarted;
 @property BOOL approveRollback;
+@property BOOL approveRemoval;
 @property NSDictionary *activatedReview;
 @property NSPasteboard *testPasteboard;
 @end
 @implementation TestManager
 - (void)run:(NSArray *)arguments request:(NSDictionary *)request {self.lastArguments=arguments;self.lastRequest=request;}
 - (BOOL)confirmRollback {return self.approveRollback;}
+- (BOOL)confirmRemoval:(NSDictionary *)plan {return self.approveRemoval;}
 - (void)startUpdateCheck {self.checksStarted++;}
 - (void)beginManagerActivation:(NSDictionary *)result {self.activatedReview=result;}
 - (NSPasteboard *)technicalPasteboard {return self.testPasteboard;}
@@ -100,17 +102,28 @@ int main(void) {@autoreleasepool {
     require([manager.installButton.title isEqual:@"Review update"] && [manager.lastArguments.firstObject isEqual:@"update"] && [manager.lastArguments containsObject:@"--check"],@"channel update offer routes into offline installation");
     NSDictionary *plan=@{@"runtime":@{@"from":@"B",@"to":@"B",@"reason":@"Installed v3 is newer than v2"},@"instructions":@{@"from":@"same",@"to":@"same",@"changes":@YES,@"reason":@"Update available",@"from_content":@"abc",@"to_content":@"def"}};
     require([[manager componentReview:plan] containsString:@"abc → def"] && [[manager componentReview:plan] containsString:@"Installed v3 is newer"],@"review loses the actual instruction change or the reason for keeping a newer runtime");
-    [manager applyInspection:@{@"state":@"installed",@"installed":installed,@"workspace":@"/owned/current",@"inkscape":@"/owned/inkscape",@"saved_inkscape_missing":@YES,@"clients":@[@{@"name":@"codex",@"binding":@{@"status":@"selected"}}]}];
+    [manager applyInspection:@{@"state":@"installed",@"installed":installed,@"workspace":@"/owned/current",@"inkscape":@"/owned/inkscape",@"saved_inkscape_missing":@YES,@"repair_kind":@"inkscape",@"clients":@[@{@"name":@"codex",@"binding":@{@"status":@"selected"}}]}];
     require(!manager.inkscape && !manager.installButton.enabled,@"missing engine silently changed to detected fallback");
     manager.inkscape=@"/owned/inkscape";[manager changeOptions:manager.inkscapeLabel];[manager install:nil];
     require([manager.lastRequest[@"inkscape_changed"] boolValue] && ![manager.lastRequest[@"workspace_changed"] boolValue],@"explicit app repair lost or unrelated workspace replaced");
-    [manager applyInspection:@{@"state":@"damaged",@"installed":@{@"bootstrap_damaged":@YES,@"runtime_build":@"newer"},@"workspace":@"/owned/current",@"inkscape":@"/owned/inkscape",@"clients":@[@{@"name":@"claude",@"available":@YES,@"binding":@{@"status":@"selected"}}]}];
+    [manager applyInspection:@{@"state":@"damaged",@"repair_kind":@"launcher",@"installed":@{@"bootstrap_damaged":@YES,@"runtime_build":@"newer"},@"workspace":@"/owned/current",@"inkscape":@"/owned/inkscape",@"clients":@[@{@"name":@"claude",@"available":@YES,@"binding":@{@"status":@"selected"}}]}];
     manager.updateAvailable=YES;[manager refreshControls];[manager install:nil];
     for(NSButton *button in manager.updateButtons)require(!button.enabled,@"damaged launcher offers a component update");
-    require([manager.installButton.title isEqual:@"Review repair"] && ![manager.lastRequest[@"configure_only"] boolValue] && [manager.lastRequest[@"clients"] isEqual:@[@"claude"]] && [manager.lastRequest[@"expected_connected"] isEqual:@[@"claude"]],@"damaged launcher hides repair or adds a client");
-    manager.workspace=@"/owned/changed";[manager changeOptions:manager.workspaceLabel];[manager install:nil];
-    require([manager.lastRequest[@"workspace_changed"] boolValue] && ![manager.lastRequest[@"inkscape_changed"] boolValue],@"repair discarded an explicit folder change");
-    require([[manager installationReview:@{@"installed":installed}] containsString:@"newer → runtime-test"],@"repair review hides possible downgrade");
+    require([manager.installButton.title isEqual:@"Review repair"] && [manager.lastRequest[@"repair_only"] isEqual:@YES] &&
+            [manager.lastRequest[@"clients"] count]==0 && ![manager.lastRequest[@"install_skills"] boolValue] &&
+            [manager.lastRequest[@"expected_connected"] count]==0,@"launcher repair must preserve existing clients and skills");
+    require([[manager installationReview:@{@"installed":installed,@"repair_only":@YES}] containsString:@"without changing your versions"],@"repair summary hides version policy");
+    NSMutableDictionary *prepared=[@{@"state":@"prepared",@"preparation_id":NSUUID.UUID.UUIDString,@"configure_only":@NO} mutableCopy];
+    require(![manager matchesInstallationRequest:prepared],@"full installation accepted as repair");
+    prepared[@"repair_only"]=@YES;
+    require([manager matchesInstallationRequest:prepared],@"matching repair rejected");
+    manager.managerOutcome=@"updated";manager.inspectingRepair=YES;
+    [manager applyInspection:@{@"state":@"installed",@"repair_kind":@"inkscape",@"installed":installed,@"manager_update_recovered":@YES,@"clients":@[]}];
+    require(!manager.managerPage && !manager.inspectingRepair && [manager.state isEqual:@"damaged"],@"an old update outcome prevented repair");
+    manager.managerOutcome=nil;
+    [manager applyInspection:@{@"state":@"damaged",@"profile_present":@YES,@"repair_kind":@"unavailable",@"clients":@[],@"candidates":@[]}];
+    manager.lastArguments=nil;[manager install:nil];
+    require(manager.hasInstallation && !manager.installButton.enabled && !manager.lastArguments,@"damaged profile entered fresh installation");
     [manager applyInspection:@{@"state":@"damaged",@"recovery_required":@YES,@"clients":@[],@"candidates":@[]}];
     require(!manager.workspace && !manager.installButton.enabled,@"recovery reused a different workspace or enabled install");
     require(manager.checkButton.enabled && !manager.rollbackButton.enabled && !manager.recoverButton.hidden,@"interrupted installation hides recovery or independent Manager check");
@@ -138,13 +151,23 @@ int main(void) {@autoreleasepool {
     [manager applyManagerCheck:currentManager error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require([manager.pageManagerAction.title isEqual:@"Check now"],@"no-update response leaves misleading Review action");
     // Cancel restores a usable offer immediately, but never retains activation consent.
-    NSDictionary *review=@{@"review_id":@"reviewed-hash",@"manager_application":@"/owned/Applications/Manager.app",@"baseline_healthy":@YES,@"installed_manager":@{@"InkscapeMCPDistribution":@"v1.0.0",@"InkscapeMCPBuildID":@"manager-old",@"InkscapeMCPRevision":@"old-revision"},@"target_manager":@{@"tag":@"v2.0.0",@"manager_build":@"manager-new",@"manager_revision":@"new-revision",@"publisher":@"publisher",@"bootstrap":@{@"build_id":@"bootstrap-new",@"source_revision":@"new-source",@"executable":@{@"sha256":@"full-target-hash"}},@"launcher_version":@2,@"text_interface":@1,@"helper_protocol":@5,@"component_format":@1},@"bootstrap_changes":@[@{@"destination":@"/owned/custom profile/bin/inkscape-mcp",@"from":@{@"sha256":@"full-before-hash"},@"to":@{@"sha256":@"full-after-hash"}}]};
+    NSDictionary *review=@{@"preparation_id":@"saved-id",@"review_id":@"reviewed-hash",@"manager_application":@"/owned/Applications/Manager.app",@"baseline_healthy":@YES,@"installed_manager":@{@"InkscapeMCPDistribution":@"v1.0.0",@"InkscapeMCPBuildID":@"manager-old",@"InkscapeMCPRevision":@"old-revision"},@"target_manager":@{@"tag":@"v2.0.0",@"manager_build":@"manager-new",@"manager_revision":@"new-revision",@"publisher":@"publisher",@"bootstrap":@{@"build_id":@"bootstrap-new",@"source_revision":@"new-source",@"executable":@{@"sha256":@"full-target-hash"}},@"launcher_version":@2,@"text_interface":@1,@"helper_protocol":@5,@"component_format":@1},@"bootstrap_changes":@[@{@"destination":@"/owned/custom profile/bin/inkscape-mcp",@"from":@{@"sha256":@"full-before-hash"},@"to":@{@"sha256":@"full-after-hash"}}]};
     manager.reviewOffer=managerUpdate[@"manager_available"];[manager invalidateCheck];[manager presentManagerReview:review];
     require([manager.managerPage isEqual:@"review"] && manager.pagePrimary.enabled && manager.connectionScroll.hidden,@"review is not a separate page");
     require([[manager reviewDetails] containsString:@"full-before-hash"] && [[manager reviewDetails] containsString:@"full-after-hash"],@"exact changes lose full identities");
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require(manager.managerOffer==nil && manager.managerReview==review,@"background check replaces consent context");
     [manager cancelManagerReview:nil];
+    require([manager.lastArguments isEqual:@[@"manager-online-cancel",@"--preparation",@"saved-id"]] && !manager.managerReview,@"Cancel must revoke the exact preparation");
+    TestManager *closing=[TestManager new];
+    closing.managerReview=review;
+    require([closing applicationShouldTerminate:NSApp]==NSTerminateCancel && closing.quitAfterDiscard &&
+        [closing.lastArguments isEqual:manager.lastArguments],@"quitting online review must wait for cancellation");
+    closing.quitAfterDiscard=NO;
+    [closing discardManagerPreparation:review online:NO];
+    require([closing.lastArguments isEqual:@[@"manager-cancel",@"--preparation",@"saved-id"]] &&
+        [closing applicationShouldTerminate:NSApp]==NSTerminateNow,@"offline cancellation must target the local stage");
+    [manager finishCancelledReview];
     require([manager.managerPage isEqual:@"settings"] && manager.managerReview==nil && manager.managerOffer!=nil && manager.pagePrimary.enabled && manager.managerUpdateButton.enabled && manager.activatedReview==nil,@"Cancel leaves stale offer or activation consent");
     require([manager.availableManager[@"tag"] isEqual:manager.managerOffer[@"tag"]],@"cancel hid the restored offer in Versions");
     [manager updateManager:nil];require([manager.lastArguments.firstObject isEqual:@"manager-online-prepare"],@"retry after Cancel skips preparation");
@@ -262,6 +285,11 @@ int main(void) {@autoreleasepool {
     NSWindow *diagnostics=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,460,222) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     [manager showConnectionSummary:healthy inSheet:diagnostics];
     [diagnostics.contentView layoutSubtreeIfNeeded];captureView(diagnostics.contentView,@"diagnostics.png");
+    require(!identifiedView(diagnostics.contentView,@"repair-connection"),@"healthy connection offers a repair");
+    [manager showConnectionSummary:managerConnectionSummary(@{@"status":@"error",@"checks":@[@{@"name":@"inkscape",@"status":@"error"}]}) inSheet:diagnostics];
+    [diagnostics.contentView layoutSubtreeIfNeeded];
+    require(identifiedView(diagnostics.contentView,@"repair-connection")!=nil,@"missing Inkscape lacks repair route");
+    captureView(diagnostics.contentView,@"repair.png");
     require([managerConnectionSummary(nil)[@"status"] isEqual:@"unavailable"],@"unavailable diagnostics appear healthy");
     require([managerConnectionSummary(@{@"status":@"error",@"checks":@[@{@"name":@"installation",@"status":@"error"}]})[@"status"] isEqual:@"error"],@"missing installation is a success");
     require([manager releaseNotesURL:@"v0.1.12"] && ![manager releaseNotesURL:@"../other"] && ![manager releaseNotesURL:@"https://example.com"],@"release notes accept arbitrary destinations");
@@ -288,6 +316,26 @@ int main(void) {@autoreleasepool {
     }
     manager.updateHistory=@[@{@"component":@"Runtime",@"from":@"v0.1.11",@"to":@"v0.1.12",@"when":@1795000000,@"time_source":@"record_modified"}];
     [manager versions:nil];
+    for(NSString *name in @[@"version-summary",@"toggle-components",@"uninstall-connection",@"restore-previous-version"])
+        require(identifiedView(manager.managerPanel,name)!=nil,@"Versions must show a summary and the management actions");
+    require(!identifiedView(manager.managerPanel,@"component-summary"),@"technical details must start collapsed");
+    [manager uninstallConnection:nil];
+    require([manager.lastArguments isEqual:@[@"uninstall"]],@"removal must start with a read-only review");
+    NSString *token=[@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    NSMutableDictionary *removalPlan=[@{@"review_id":token,@"uninstalled":@NO,@"installation":manager.installation,
+        @"archive":@"/private/test",@"clients":@[@"codex"],@"client_paths":@[@"/private/config.toml"],@"skills":@[],@"preserved_clients":@[],
+        @"preserved_skills":@[],@"active_connections":@NO,@"can_apply":@YES} mutableCopy];
+    [manager finishRemovalStep:removalPlan arguments:manager.lastArguments];
+    require([manager.lastArguments isEqual:@[@"uninstall"]],@"cancelling removal must not invoke the helper again");
+    manager.approveRemoval=YES;
+    [manager finishRemovalStep:removalPlan arguments:manager.lastArguments];
+    require([manager.lastArguments isEqual:@[@"uninstall",@"--preparation",token]],@"approval must bind the reviewed profile");
+    removalPlan[@"recovery_required"]=@YES;
+    NSAlert *recovery=[manager removalPrompt:removalPlan];
+    require(!recovery.showsSuppressionButton && [recovery.buttons[1].title isEqual:@"Restore connection"],@"recovery offered uninstall");
+    removalPlan[@"review_id"]=@"invalid";
+    require(![manager validRemovalReview:removalPlan],@"malformed removal token accepted");
+    [manager toggleComponents:nil];
     NSMutableSet *values=[NSMutableSet new];
     for(NSView *v in descendants(manager.managerPanel))if([v isKindOfClass:NSTextField.class])[values addObject:((NSTextField *)v).stringValue];
     require([values containsObject:@"v0.1.11 → v0.1.12"] && [values containsObject:@"Build 87651234"] && [values containsObject:@"Content 11223344"],@"history or available versions are missing");

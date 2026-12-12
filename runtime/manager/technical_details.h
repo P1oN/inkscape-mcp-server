@@ -23,8 +23,19 @@
     if([tag rangeOfString:pattern options:NSRegularExpressionSearch].location==NSNotFound)return nil;
     return [NSURL URLWithString:[@"https://github.com/P1oN/inkscape-mcp-server/releases/tag/" stringByAppendingString:tag]];
 }
-- (void)openReleaseNotes:(NSButton *)sender {
-    NSURL *url=[self releaseNotesURL:[sender.cell representedObject]];
+- (void)openReleaseNotes:(id)sender {
+    id tag=[sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : [[sender cell] representedObject];
+    if([tag isKindOfClass:NSArray.class]){
+        NSMenu *menu=[NSMenu new];
+        for(NSString *version in tag){
+            if(![self releaseNotesURL:version])continue;
+            NSMenuItem *item=[menu addItemWithTitle:[NSString stringWithFormat:@"Release notes for %@",version] action:@selector(openReleaseNotes:) keyEquivalent:@""];
+            item.representedObject=version;item.target=self;
+        }
+        [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+        return;
+    }
+    NSURL *url=[self releaseNotesURL:tag];
     if(url && ![NSWorkspace.sharedWorkspace openURL:url]){
         NSAlert *alert=[NSAlert new];alert.messageText=@"Couldn’t open release notes";
         alert.informativeText=url.absoluteString;[alert beginSheetModalForWindow:self.window completionHandler:nil];
@@ -145,22 +156,78 @@
     NSStackView *text=managerStack(@[channel,location],NSUserInterfaceLayoutOrientationVertical,6);managerFill(channel,text);managerFill(location,text);
     [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [text.widthAnchor constraintGreaterThanOrEqualToConstant:220].active=YES;
-    NSButton *details=[self pageButton:@"Build IDs & paths" action:@selector(showTechnicalDetails:)];
-    NSStackView *row=managerStack(@[text,details],NSUserInterfaceLayoutOrientationHorizontal,16);
-    if(!self.otherManagerApplication.length)return managerCard(row);
-    NSString *other=self.otherManagerApplication.stringByAbbreviatingWithTildeInPath;
-    NSTextField *notice=managerLabel([NSString stringWithFormat:@"Another copy is in %@. Only the running copy will be updated.",other],12,NSColor.labelColor);
-    notice.identifier=@"other-manager";notice.selectable=YES;
-    NSStackView *body=managerStack(@[row,notice],NSUserInterfaceLayoutOrientationVertical,10);
-    managerFill(row,body);managerFill(notice,body);return managerCard(body);
+    return text;
+}
+- (NSView *)versionRow:(NSString *)title value:(NSString *)value {
+    NSTextField *name=managerLabel(title,14,NSColor.labelColor);
+    name.font=[NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    NSTextField *version=managerLabel(value,13,NSColor.secondaryLabelColor);
+    version.selectable=YES;version.alignment=NSTextAlignmentRight;
+    version.accessibilityLabel=[NSString stringWithFormat:@"%@ version",title];
+    NSStackView *row=managerStack(@[name,managerSpacer(),version],NSUserInterfaceLayoutOrientationHorizontal,16);
+    row.edgeInsets=NSEdgeInsetsMake(0,0,0,16);
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:22].active=YES;
+    return row;
+}
+- (NSView *)versionSummary {
+    NSString *manager=[self managerVersion];
+    if(self.localManager || [manager isEqual:@"local-candidate"] || [manager isEqual:@"development"])manager=@"Local build";
+    NSString *connection=self.installedComponents[@"runtime_distribution"];
+    if(!self.installedComponents)connection=[self componentIdentityState];
+    else if(self.repairRequired)connection=@"Needs repair";
+    else if(![self releaseNotesURL:connection])connection=[self runtimeOrigin];
+    NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+    NSStackView *rows=managerStack(@[[self versionRow:@"Manager" value:manager],divider,[self versionRow:@"Connection" value:connection]],NSUserInterfaceLayoutOrientationVertical,15);
+    for(NSView *view in rows.arrangedSubviews)managerFill(view,rows);
+    NSBox *card=managerCard(rows);card.identifier=@"version-summary";
+    return card;
+}
+- (void)toggleComponents:(id)sender {
+    if(self.running || self.detailsWindow || ![self.managerPage isEqual:@"versions"])return;
+    self.componentsExpanded=!self.componentsExpanded;
+    [self renderManagerPage];
+    [self.window makeFirstResponder:self.pageManagerAction];
+    NSAccessibilityPostNotification(self.pageManagerAction,NSAccessibilityValueChangedNotification);
+}
+- (NSButton *)versionLink:(NSString *)title action:(SEL)action {
+    NSButton *link=[self pageButton:title action:action];
+    link.bordered=NO;link.contentTintColor=[self versionsActionColor:NO];
+    link.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    [link.heightAnchor constraintGreaterThanOrEqualToConstant:34].active=YES;
+    return link;
+}
+- (NSView *)versionActions {
+    self.pageManagerAction=[self versionLink:self.componentsExpanded ? @"Hide components" : @"Show all components" action:@selector(toggleComponents:)];
+    self.pageManagerAction.identifier=@"toggle-components";
+    self.pageManagerAction.accessibilityExpanded=self.componentsExpanded;
+    NSButton *details=[self versionLink:@"Build IDs & paths" action:@selector(showTechnicalDetails:)];
+    NSStackView *actions=managerStack(@[self.pageManagerAction,details],NSUserInterfaceLayoutOrientationHorizontal,32);
+    id plan=self.componentCheck[@"plan"];
+    id components=!self.checkTask && !self.componentCheckError && [self.componentCheck[@"update_available"] isEqual:@YES]
+        && [plan isKindOfClass:NSDictionary.class] ? plan[@"release"] : nil;
+    NSArray *tags=@[[self availableManager][@"tag"] ?: [self managerVersion],components ?: self.installedComponents[@"runtime_distribution"] ?: @""];
+    NSMutableArray *valid=[NSMutableArray new];
+    for(id tag in [NSOrderedSet orderedSetWithArray:tags])if([self releaseNotesURL:tag])[valid addObject:tag];
+    if(valid.count){
+        NSButton *notes=[self versionLink:@"Release notes" action:@selector(openReleaseNotes:)];
+        notes.identifier=@"release-notes";
+        notes.toolTip=valid.count==1 ? [self releaseNotesURL:valid.firstObject].absoluteString : @"Choose a release on GitHub";
+        notes.accessibilityLabel=[NSString stringWithFormat:@"Release notes for %@ on GitHub",[valid componentsJoinedByString:@" and "]];
+        [notes.cell setRepresentedObject:valid.count==1 ? valid.firstObject : valid.copy];
+        [actions addArrangedSubview:notes];
+    }
+    return actions;
 }
 - (NSView *)savedVersionHistory {
-    NSStackView *history=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,12);
+    BOOL expanded=self.componentsExpanded;
+    NSStackView *history=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,16);
     history.identifier=@"update-history";
-    NSTextField *heading=managerLabel(@"Recent saved versions",15,NSColor.labelColor);
-    heading.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    NSTextField *heading=managerLabel(@"Recent changes",16,NSColor.labelColor);
+    heading.font=[NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
     [self addUpdateView:heading to:history];
     NSMutableArray *rows=[NSMutableArray new];
+    NSDateFormatter *compact=[NSDateFormatter new];
+    [compact setLocalizedDateFormatFromTemplate:@"dMMMjm"];
     for(NSDictionary *item in self.updateHistory){
         if(![item isKindOfClass:NSDictionary.class] || ![item[@"time_source"] isEqual:@"record_modified"]
            || ![@[@"Runtime",@"Instructions",@"Manager"] containsObject:item[@"component"] ?: @""]
@@ -168,26 +235,52 @@
            || ![item[@"when"] isKindOfClass:NSNumber.class])continue;
         NSTimeInterval when=[item[@"when"] doubleValue];
         if(!(when>=0 && when<=NSDate.date.timeIntervalSince1970))continue;
-        NSString *date=[NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:when]
+        NSDate *timestamp=[NSDate dateWithTimeIntervalSince1970:when];
+        NSString *date=[NSDateFormatter localizedStringFromDate:timestamp
                                                      dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
         NSString *change=[NSString stringWithFormat:@"%@ → %@",item[@"from"],item[@"to"]];
-        NSTextField *versions=managerLabel(change,13,NSColor.labelColor);versions.selectable=YES;
+        NSString *component=item[@"component"];
+        if(!expanded){
+            if([component isEqual:@"Runtime"])component=@"Connection";
+            component=[component stringByAppendingString:[item[@"from"] isEqual:@"Not installed"] ? @" installed" : @" updated"];
+        }
+        NSTextField *versions=managerLabel(expanded ? change : item[@"to"],13,NSColor.labelColor);
+        versions.selectable=YES;versions.toolTip=change;
         versions.lineBreakMode=NSLineBreakByWordWrapping;
         [versions setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [rows addObject:@[managerLabel(item[@"component"],13,NSColor.labelColor),versions,managerLabel(date,12,NSColor.secondaryLabelColor)]];
-        if(rows.count==9)break;
+        BOOL sameYear=[NSCalendar.currentCalendar isDate:timestamp equalToDate:NSDate.date toUnitGranularity:NSCalendarUnitYear];
+        NSTextField *time=managerLabel(!expanded && sameYear ? [compact stringFromDate:timestamp] : date,12,NSColor.secondaryLabelColor);
+        time.alignment=NSTextAlignmentRight;
+        time.toolTip=[NSString stringWithFormat:@"Saved record modified %@",date];time.accessibilityLabel=time.toolTip;
+        [rows addObject:@[managerLabel(component,13,NSColor.labelColor),versions,time]];
+        if(rows.count==(expanded ? 9 : 2))break;
     }
     if(rows.count){
-        [self addUpdateView:managerLabel(@"Dates show when each saved record was last modified.",12,NSColor.secondaryLabelColor) to:history];
+        if(expanded)[self addUpdateView:managerLabel(@"Dates show when each saved record was last modified.",12,NSColor.secondaryLabelColor) to:history];
         NSGridView *grid=[NSGridView gridViewWithViews:rows];
-        grid.columnSpacing=16;grid.rowSpacing=12;grid.xPlacement=NSGridCellPlacementFill;grid.yPlacement=NSGridCellPlacementCenter;
+        grid.columnSpacing=16;grid.rowSpacing=16;grid.xPlacement=NSGridCellPlacementFill;grid.yPlacement=NSGridCellPlacementCenter;
+        if(!expanded)[grid columnAtIndex:0].width=216;
         [self addUpdateView:grid to:history];
     }else [self addUpdateView:managerLabel(@"No saved changes to show.",13,NSColor.secondaryLabelColor) to:history];
     return history;
 }
 - (NSView *)versionsAndHistory {
     NSStackView *body=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,18);
-    [self addUpdateView:[self installedComponentSummary] to:body];
+    NSView *summary=[self versionSummary];
+    [self addUpdateView:summary to:body];
+    [body setCustomSpacing:8 afterView:summary];
+    NSView *actions=[self versionActions];[body addArrangedSubview:actions];
+    [body setCustomSpacing:30 afterView:actions];
+    if(self.otherManagerApplication.length){
+        NSString *other=self.otherManagerApplication.stringByAbbreviatingWithTildeInPath;
+        NSTextField *notice=managerLabel([NSString stringWithFormat:@"Another copy is in %@. Only the running copy will be updated.",other],12,NSColor.labelColor);
+        notice.identifier=@"other-manager";notice.selectable=YES;
+        [self addUpdateView:notice to:body];
+    }
+    if(self.componentsExpanded){
+        [self addUpdateView:[self installedComponentSummary] to:body];
+        [self addUpdateView:[self compactManagerLocation] to:body];
+    }
     id plan=self.componentCheck[@"plan"];
     NSString *managerIssue=self.managerCheckError ? [self checkProblem:self.managerCheckError] :
         [self unknownManagerVersion] ? @"The installed build has no comparable release version." : nil;
@@ -195,23 +288,17 @@
     if(!componentIssue && [plan isKindOfClass:NSDictionary.class] && ([self unresolvedComponent:plan[@"runtime"]] || [self unresolvedComponent:plan[@"instructions"]]))
         componentIssue=@"The installed version could not be compared with this release.";
     if(managerIssue)[self addUpdateView:[self updateParagraph:[@"Manager — " stringByAppendingString:managerIssue]] to:body];
-    else if(self.localManager)[self addUpdateView:[self updateParagraph:@"To update this local build of Manager, replace the app in the same folder."] to:body];
+    else if(self.localManager && self.componentsExpanded)[self addUpdateView:[self updateParagraph:@"To update this local build of Manager, replace the app in the same folder."] to:body];
     if(componentIssue)[self addUpdateView:[self updateParagraph:[@"Connection — " stringByAppendingString:componentIssue]] to:body];
-    id components=!self.checkTask && !self.componentCheckError && [self.componentCheck[@"update_available"] isEqual:@YES]
-        && [plan isKindOfClass:NSDictionary.class] ? plan[@"release"] : nil;
-    NSArray *tags=@[[self availableManager][@"tag"] ?: [self managerVersion],components ?: self.installedComponents[@"runtime_distribution"] ?: @""];
-    for(id tag in [NSOrderedSet orderedSetWithArray:tags]){
-        NSURL *url=[self releaseNotesURL:tag];if(!url)continue;
-        NSString *title=[NSString stringWithFormat:@"Release notes for %@",tag];
-        NSButton *link=[NSButton buttonWithTitle:title target:self action:@selector(openReleaseNotes:)];
-        link.identifier=@"release-notes";link.bordered=NO;link.toolTip=url.absoluteString;
-        link.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{NSForegroundColorAttributeName:NSColor.linkColor,NSFontAttributeName:[NSFont systemFontOfSize:13]}];
-        link.accessibilityLabel=[title stringByAppendingString:@" on GitHub"];
-        [link.cell setRepresentedObject:tag];
-        [body addArrangedSubview:link];
-    }
-    [self addUpdateView:[self compactManagerLocation] to:body];
-    [self addUpdateView:[self savedVersionHistory] to:body];
+    NSView *history=[self savedVersionHistory];[self addUpdateView:history to:body];
+    [body setCustomSpacing:29 afterView:history];
+    self.pageSecondary=[self pageButton:@"Restore previous version…" action:@selector(rollbackFromSettings:)];
+    self.pageSecondary.identifier=@"restore-previous-version";
+    self.pageSecondary.controlSize=NSControlSizeLarge;
+    self.pageSecondary.toolTip=@"Restore the previous connection. Client settings and skills may also change.";
+    self.pageSecondary.accessibilityHelp=self.pageSecondary.toolTip;
+    [self.pageSecondary.widthAnchor constraintGreaterThanOrEqualToConstant:220].active=YES;
+    [body addArrangedSubview:self.pageSecondary];
     return body;
 }
 - (NSArray<NSDictionary<NSString *,NSString *> *> *)technicalFields {

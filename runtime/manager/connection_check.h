@@ -24,7 +24,7 @@ static NSDictionary *managerConnectionSummary(id report) {
             else if([installationIssue isEqual:@"Inspection timed out. Check folder access and retry."])
                 detail=@"The check timed out. Make sure the installation folder is available and try again.";
             else detail=@"Check the installation folder and finish setup on the connection screen.";
-        }else if([states[@"inkscape"] isEqual:@"error"])detail=@"Choose Inkscape again on the connection screen.";
+        }else if([states[@"inkscape"] isEqual:@"error"])detail=@"Inkscape MCP couldn’t find Inkscape. Choose the app again to restore the connection.";
         else if([states[@"workspace"] isEqual:@"error"])detail=@"Make sure Manager can open your saved workspace folders.";
         else if([states[@"mcp"] isEqual:@"error"])detail=@"Inkscape MCP didn’t respond. Try again or review your setup on the connection screen.";
         else detail=@"Manager couldn’t verify the installation. Review repair options on the connection screen.";
@@ -47,7 +47,7 @@ static NSDictionary *managerConnectionSummary(id report) {
     BOOL codex=[states[@"codex"] isEqual:@"ok"],claude=[states[@"claude"] isEqual:@"ok"];
     if(!codex && !claude)return unavailable;
     NSString *client=codex && claude ? @"Codex and Claude Code" : codex ? @"Codex" : @"Claude Code";
-    return @{@"status":@"ok",@"title":@"Connection check passed",
+    return @{@"status":@"ok",@"title":@"Your connection is working",
              @"detail":[NSString stringWithFormat:@"Inkscape MCP responded. Your saved settings for %@ match this installation.",client]};
 }
 
@@ -77,6 +77,12 @@ static NSDictionary *managerConnectionSummary(id report) {
     [close.widthAnchor constraintGreaterThanOrEqualToConstant:90].active=YES;
     NSStackView *actions=managerStack(@[managerSpacer(),close],NSUserInterfaceLayoutOrientationHorizontal,12);
     if(summary)[actions insertArrangedSubview:[self pageButton:@"Check again" action:@selector(retryConnectionCheck:)] atIndex:0];
+    if(!self.preparation && !self.managerReview && !self.running &&
+       [@[@"warning",@"error"] containsObject:summary[@"status"] ?: @""]){
+        NSButton *repair=[self pageButton:@"Repair connection…" action:@selector(reviewConnectionRepair:)];
+        repair.identifier=@"repair-connection";
+        [self stylePrimary:repair];[actions addArrangedSubview:repair];
+    }
     for(NSView *view in @[status,actions]){
         view.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:view];
         [view.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:24].active=YES;
@@ -129,10 +135,20 @@ static NSDictionary *managerConnectionSummary(id report) {
 
 - (void)checkConnection:(id)sender {
     if(self.window.attachedSheet || self.diagnosticTask || !self.pageSecondary.enabled || ![self.managerPage isEqual:@"settings"])return;
-    NSWindow *sheet=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,460,222) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    NSWindow *sheet=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,464,236) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     sheet.title=@"Check connection";
     [self.window beginSheet:sheet completionHandler:nil];
     [self runConnectionCheckInSheet:sheet];
+}
+
+- (void)reviewConnectionRepair:(NSButton *)sender {
+    if(!sender.window || sender.window!=self.window.attachedSheet || self.running || self.diagnosticTask ||
+       self.managerReview || self.preparation || ![self.managerPage isEqual:@"settings"])return;
+    [self.window endSheet:sender.window];
+    [self backToConnection:nil];
+    self.inspectingRepair=YES;
+    // Reinspect before choosing a repair. A diagnostic is never consent to write.
+    [self inspect];
 }
 
 - (void)retryConnectionCheck:(NSButton *)sender {
