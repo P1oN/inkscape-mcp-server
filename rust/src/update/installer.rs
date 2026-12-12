@@ -703,6 +703,33 @@ fn configure_profile(settings: &mut Settings, request: &Request) -> Result<()> {
     settings.validate()
 }
 
+// Only compare after checking both runtime inventories and instruction bundles.
+// A download names the archive, while an offline install names its FILES.json.
+fn same_verified_components(root: &Path, installed: &Selector, bundled: &Pair) -> bool {
+    let mut comparable = bundled.clone();
+    comparable
+        .runtime
+        .asset
+        .clone_from(&installed.current.runtime.asset);
+    if comparable == installed.current {
+        return true;
+    }
+    // A component-only update can retain an older instruction label and the
+    // runtime's original release. Repair must not rewrite these origins. Keep
+    // explicit version changes on healthy installs and compare all contracts.
+    comparable.tag.clone_from(&installed.current.tag);
+    comparable
+        .runtime
+        .distribution_tag
+        .clone_from(&installed.current.runtime.distribution_tag);
+    comparable
+        .instructions
+        .version
+        .clone_from(&installed.current.instructions.version);
+    comparable == installed.current
+        && installation_report(root, installed)["bootstrap_damaged"] == true
+}
+
 fn prepare_bundled(
     root: &Path,
     request: &mut Request,
@@ -774,6 +801,7 @@ fn prepare_bundled(
         distribution_tag: runtime_distribution,
         build_id: metadata["build_info"]["build_id"]
             .as_str()
+            .filter(|id| identifier(id))
             .ok_or("missing build")?
             .into(),
         source_revision: metadata["build_info"]["revision"]
@@ -794,6 +822,15 @@ fn prepare_bundled(
             )?),
         },
     };
+    // stage_runtime verifies each tree against its own inventory and reuses
+    // occupied build IDs. Require the same inventory before issuing receipts.
+    let target = root.join("runtime").join(&runtime.build_id);
+    if present(&target)
+        && FileIdentity::of(&read(&target.join("FILES.json"), 2 * 1024 * 1024)?)
+            != runtime.asset.identity
+    {
+        return Err("installed runtime inventory differs from the bundled build".into());
+    }
     stage_runtime(root, &request.package, &runtime)?;
     let bundle = instructions::Instructions::load(&request.instructions)?;
     stage_instructions(root, &request.instructions, &bundle.manifest)?;
@@ -810,10 +847,10 @@ fn prepare_bundled(
             .map(|s| s.channel.clone())
             .unwrap_or_else(|| request.channel.clone()),
     };
-    if let Some(old) = &existing
-        && old.current == selected.current
+    if let Some(old) = existing
+        && same_verified_components(root, &old, &selected.current)
     {
-        selected = old.clone();
+        selected = old;
     }
     // Authorize the retained rollback runtime for this helper before replacing it.
     if let Some(previous) = &selected.previous {
@@ -1811,6 +1848,122 @@ mod tests {
         assert_ne!(first_path, second_path);
         assert_eq!(Instructions::load(&first_path).unwrap().manifest, first);
         assert_eq!(Instructions::load(&second_path).unwrap().manifest, second);
+    }
+    #[test]
+    fn bundled_repair_keeps_downloaded_selector_and_checks_runtime_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("installed");
+        for dir in ["runtime", "instructions", "staging"] {
+            mkdir(&root.join(dir)).unwrap();
+        }
+        let package = base.join("package");
+        mkdir(&package.join("bin")).unwrap();
+        mkdir(&package.join("libexec/inkscape-mcp")).unwrap();
+        for name in [
+            "inkscape-mcp",
+            "inkscape-mcp-client",
+            "inkscape-mcp-supervisor",
+            "inkscape-mcp-inx",
+            "inkscape-mcp-live",
+        ] {
+            write(&package.join("bin").join(name), b"fixture, never executed").unwrap();
+        }
+        let bundle = base.join("instructions");
+        let files = instructions::default_files();
+        for (name, bytes) in &files {
+            let path = bundle.join(name);
+            mkdir(path.parent().unwrap()).unwrap();
+            write(&path, bytes).unwrap();
+        }
+        write_json(
+            &bundle.join("manifest.json"),
+            &instructions::manifest("first", &files),
+        )
+        .unwrap();
+        let mut request: Request = serde_json::from_value(json!({
+            "package": package, "instructions": bundle, "channel": "prerelease",
+            "workspace": base, "inkscape": base.join("inkscape"), "clients": ["codex"]
+        }))
+        .unwrap();
+        let publish = |build: &str| {
+            write_json(&package.join("libexec/inkscape-mcp/package.json"), &json!({
+                "build_info":{"build_id":build, "revision":"unknown"},
+                "update_contract":{"text_interface":TEXT_INTERFACE,"helper_protocol":HELPER_PROTOCOL}
+            })).unwrap();
+            let mut contents = inventory(&package, 1024 * 1024).unwrap();
+            contents.remove("FILES.json");
+            write_json(&package.join("FILES.json"), &contents).unwrap();
+            write_json(
+                &base.join("offline-components.json"),
+                &json!({
+                    "runtime_build":build, "distribution":build
+                }),
+            )
+            .unwrap();
+        };
+        publish("v1.0.0");
+        let first = prepare_bundled(&root, &mut request, None).unwrap();
+        publish("v2.0.0");
+        let mut online = prepare_bundled(&root, &mut request, Some(first.clone())).unwrap();
+        assert_eq!(online.previous.as_ref(), Some(&first.current));
+        online.current.runtime.asset = Asset {
+            name: "inkscape-mcp-macos-arm64.tar.gz".into(),
+            identity: FileIdentity::of(b"downloaded archive"),
+        };
+        for name in BOOTSTRAP_BINARIES {
+            apply_file(&root.join(name), b"fixture, never executed", 0o700).unwrap();
+        }
+        let entry = root.join(BOOTSTRAP_BINARIES[0]);
+        apply_file(&entry, b"fixture, never executed", 0o600).unwrap();
+        assert_eq!(
+            prepare_bundled(&root, &mut request, Some(online.clone())).unwrap(),
+            online
+        );
+
+        // A runtime-only update retained A's text. A later distribution can
+        // reuse B's runtime and re-label that same text with a new source SHA.
+        write_json(
+            &bundle.join("manifest.json"),
+            &instructions::manifest("second", &files),
+        )
+        .unwrap();
+        write_json(
+            &base.join("offline-components.json"),
+            &json!({
+                "runtime_build":"v2.0.0", "runtime_distribution":"v2.0.0", "distribution":"v3.0.0"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prepare_bundled(&root, &mut request, Some(online.clone())).unwrap(),
+            online
+        );
+        let mut revised = files;
+        revised
+            .get_mut("initialize.txt")
+            .unwrap()
+            .extend_from_slice(b"\nChanged text.");
+        write(&bundle.join("initialize.txt"), &revised["initialize.txt"]).unwrap();
+        write_json(
+            &bundle.join("manifest.json"),
+            &instructions::manifest("second", &revised),
+        )
+        .unwrap();
+        let changed = prepare_bundled(&root, &mut request, Some(online.clone())).unwrap();
+        assert_eq!(changed.previous.as_ref(), Some(&online.current));
+        assert_eq!(changed.current.tag, "v3.0.0");
+        assert_eq!(changed.current.runtime.distribution_tag, "v2.0.0");
+        assert_ne!(
+            changed.current.instructions.content_id,
+            online.current.instructions.content_id
+        );
+
+        // Both inventories verify independently, but the occupied build cannot
+        // stand in for a different package with the same build and revision.
+        write(&package.join("bin/inkscape-mcp"), b"different bytes").unwrap();
+        publish("v2.0.0");
+        assert!(prepare_bundled(&root, &mut request, Some(online)).is_err());
     }
     #[test]
     fn discovery_binds_bootstrap_identity_to_both_files_without_execution() {
