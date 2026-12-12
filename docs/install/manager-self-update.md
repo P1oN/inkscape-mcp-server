@@ -19,6 +19,14 @@ to upgrade that launcher. Fresh, prepared-only and damaged MCP roots do not need
 The channel remains the user's stable/prerelease choice; opening Manager never installs an
 online update. MCP startup/reconnect stays offline and never opens Manager or Inkscape.
 
+Discovery orders eligible immutable releases by semantic version across up to ten pages
+of 100 releases. It skips tags at or below the installed Manager version before downloading
+manifests. It verifies each remaining candidate in descending order until it finds a
+compatible change to the Manager or its helper. A candidate must support the known
+settings and selector formats, current components and any saved rollback pair. These
+checks run again under the installation lock before publication. Invalid release
+metadata stops the check.
+
 Choose **Review Manager update…** to download and verify the candidate. Review lists the
 installed and target Manager/bootstrap identities, exact destination, changed bootstrap files
 and hashes, publisher, and restart requirement. Only **Update Manager and restart** authorizes

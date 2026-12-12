@@ -48,6 +48,150 @@ fn move_path(source: &Path, target: &Path) -> Result<()> {
 fn record_name(pair: &Pair) -> String {
     FileIdentity::of(&serde_json::to_vec(pair).unwrap()).sha256
 }
+
+// Instruction labels from CI are commit hashes. A runtime-only update changes
+// Pair.tag without changing those instructions. Follow only matching, committed
+// selections, with a hard bound even if rollback has made the history cyclic.
+pub(super) fn instruction_release(root: &Path, before: &Selector) -> Result<Option<String>> {
+    let version = &before.current.instructions.version;
+    if super::download::distribution_version(version).is_some() {
+        return Ok(Some(version.clone()));
+    }
+    if let Some(source) = recorded_instruction_releases(root, before)? {
+        return Ok(source.after);
+    }
+    let mut current = before.current.clone();
+    let mut previous = before.previous.clone();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(old) = previous {
+        let key = record_name(&old);
+        if visited.len() >= 16 || !visited.insert(key.clone()) {
+            return Ok(None);
+        }
+        let path = root.join("history").join(format!("{key}.json"));
+        if !path.try_exists().map_err(|e| e.to_string())? && !path.is_symlink() {
+            // The original offline installation has no component transaction.
+            return Ok(Some(if old.instructions == current.instructions {
+                old.tag
+            } else {
+                current.tag
+            }));
+        }
+        let record: Journal = super::storage::json(&path)?;
+        if record.format != FORMAT || record.after.current != old {
+            return Ok(None);
+        }
+        if record.before.current == current {
+            // We rolled back to the pair preceding this update. Its older
+            // predecessor is in the original transaction's before snapshot.
+            previous = record.before.previous;
+        } else if old.instructions == current.instructions {
+            current = old;
+            previous = Some(record.before.current);
+        } else {
+            break;
+        }
+    }
+    Ok(Some(current.tag))
+}
+
+// Keep the format-1 selector and journal readable by existing launchers. Only
+// published history can reference these transaction-local instruction origins.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstructionReleases {
+    format: u32,
+    transaction: String,
+    before_pair: String,
+    after_pair: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+fn recorded_instruction_releases(
+    root: &Path,
+    selected: &Selector,
+) -> Result<Option<InstructionReleases>> {
+    let Some(previous) = &selected.previous else {
+        return Ok(None);
+    };
+    let key = record_name(&selected.current);
+    let path = root.join("history").join(format!("{key}.json"));
+    if !path.try_exists().map_err(|e| e.to_string())? && !path.is_symlink() {
+        return Ok(None);
+    }
+    let journal: Journal = json(&path)?;
+    if journal.format != FORMAT
+        || journal.after.current != selected.current
+        || journal.after.previous != selected.previous
+        || journal.before.current != *previous
+    {
+        return Ok(None);
+    }
+    read_instruction_releases(root, &journal)
+}
+
+fn read_instruction_releases(
+    root: &Path,
+    journal: &Journal,
+) -> Result<Option<InstructionReleases>> {
+    let path = transaction_path(root, &journal.id)?.join("instruction-releases.json");
+    if !path.try_exists().map_err(|e| e.to_string())? && !path.is_symlink() {
+        return Ok(None);
+    }
+    let sources: InstructionReleases =
+        serde_json::from_slice(&read(&path, 4096)?).map_err(|e| e.to_string())?;
+    if sources.format != FORMAT
+        || sources.transaction != journal.id
+        || sources.before_pair != record_name(&journal.before.current)
+        || sources.after_pair != record_name(&journal.after.current)
+        || sources
+            .before
+            .as_deref()
+            .is_some_and(|tag| !identifier(tag))
+        || sources.after.as_deref().is_some_and(|tag| !identifier(tag))
+    {
+        return Err("instruction origins do not match the selected update".into());
+    }
+    Ok(Some(sources))
+}
+
+fn save_instruction_releases(
+    root: &Path,
+    journal: &Journal,
+    restore: Option<&Journal>,
+) -> Result<()> {
+    let (before, after) = if let Some(original) = restore {
+        if let Some(saved) = read_instruction_releases(root, original)? {
+            (saved.after, saved.before)
+        } else {
+            (
+                instruction_release(root, &journal.before)?,
+                instruction_release(root, &original.before)?,
+            )
+        }
+    } else {
+        let before = instruction_release(root, &journal.before)?;
+        let after = if journal.before.current.instructions == journal.after.current.instructions {
+            before.clone()
+        } else {
+            Some(journal.after.current.tag.clone())
+        };
+        (before, after)
+    };
+    let record = InstructionReleases {
+        format: FORMAT,
+        transaction: journal.id.clone(),
+        before_pair: record_name(&journal.before.current),
+        after_pair: record_name(&journal.after.current),
+        before,
+        after,
+    };
+    write_json(
+        &transaction_path(root, &journal.id)?.join("instruction-releases.json"),
+        &record,
+    )
+}
 fn validate_journal(root: &Path, journal: &Journal, settings: &Settings) -> Result<PathBuf> {
     if journal.format != FORMAT
         || journal.skills.len() > 2
@@ -298,6 +442,7 @@ pub fn activate(
     };
     write_json(&base.join("selector-before.json"), &journal.before)?;
     write_json(&base.join("selector-after.json"), &journal.after)?;
+    save_instruction_releases(root, &journal, restore)?;
     // Inventory recheck after preparation; no write has occurred in skill discovery yet.
     if selector(root)? != journal.before {
         return Err("installation changed while staging".into());
@@ -357,4 +502,138 @@ pub fn rollback(root: &Path, settings: &Settings) -> Result<Activation> {
     };
     // Only restore destinations actually changed by the selected update.
     activate(root, before, after, settings, Some(&record))
+}
+
+#[cfg(test)]
+mod instruction_release_tests {
+    use super::super::instructions;
+    use super::*;
+    use serde_json::{Value, json};
+    #[test]
+    fn runtime_changes_and_rollback_do_not_relabel_opaque_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        mkdir(&root.join("history")).unwrap();
+        let pair = |tag: &str| Pair {
+            tag: tag.into(),
+            runtime: RuntimeManifest {
+                format: FORMAT,
+                distribution_tag: tag.into(),
+                build_id: tag.into(),
+                source_revision: "unknown".into(),
+                os: "macos".into(),
+                architecture: "aarch64".into(),
+                minimum_os_major: 15,
+                text_interface: TEXT_INTERFACE,
+                helper_protocol: HELPER_PROTOCOL,
+                launcher_minimum: 1,
+                asset: super::super::manager_release::fixture_manifest().asset,
+            },
+            instructions: instructions::manifest(&"a".repeat(40), &instructions::default_files()),
+        };
+        let original = Selector {
+            format: FORMAT,
+            current: pair("v1.2.0-beta.1"),
+            previous: None,
+            channel: "prerelease".into(),
+        };
+        let publish = |before: &Selector, current: Pair| {
+            let after = Selector {
+                current,
+                previous: Some(before.current.clone()),
+                ..before.clone()
+            };
+            let record = Journal {
+                format: FORMAT,
+                id: "test".into(),
+                before: before.clone(),
+                after: after.clone(),
+                skills: vec![],
+            };
+            let name = record_name(&after.current);
+            write_json(&root.join("history").join(format!("{name}.json")), &record).unwrap();
+            after
+        };
+        let first = publish(&original, pair("v1.0.0"));
+        let second = publish(&first, pair("v1.1.0"));
+        assert_eq!(
+            instruction_release(&root, &second).unwrap(),
+            Some(original.current.tag.clone())
+        );
+        // A later text update followed by rollback also restores the origin
+        // of the older text, even though the predecessor now has other bytes.
+        let mut changed_text = second.current.clone();
+        changed_text.tag = "v1.3.0".into();
+        let mut files = instructions::default_files();
+        files
+            .get_mut("initialize.txt")
+            .unwrap()
+            .extend_from_slice(b"\nOther text\n");
+        changed_text.instructions = instructions::manifest(&"b".repeat(40), &files);
+        let later = publish(&second, changed_text);
+        let reverted = publish(&later, second.current.clone());
+        let restored = instruction_release(&root, &reverted).unwrap();
+        assert_eq!(restored.as_deref(), Some("v1.2.0-beta.1"));
+        let second = publish(&first, pair("v1.1.0"));
+        let rolled_back = publish(&second, first.current.clone());
+        for selection in [&original, &first, &rolled_back] {
+            assert_eq!(
+                instruction_release(&root, selection).unwrap(),
+                Some(original.current.tag.clone())
+            );
+        }
+        // Repeated toggles can overwrite both original history entries. Do
+        // not guess an origin or offer an implicit downgrade in that case.
+        let toggled = publish(&rolled_back, second.current.clone());
+        let unknown = instruction_release(&root, &toggled).unwrap();
+        assert_eq!(unknown, None);
+
+        // New updates preserve both origins. More than sixteen runtime
+        // changes and repeated rollback therefore need no history traversal.
+        let publish_with_origins = |before: &Selector, current: Pair, restore: Option<&Journal>| {
+            let record = Journal {
+                format: FORMAT,
+                id: uuid::Uuid::new_v4().to_string(),
+                before: before.clone(),
+                after: Selector {
+                    current,
+                    previous: Some(before.current.clone()),
+                    ..before.clone()
+                },
+                skills: vec![],
+            };
+            mkdir(&root.join("backups").join(&record.id)).unwrap();
+            save_instruction_releases(&root, &record, restore).unwrap();
+            let key = record_name(&record.after.current);
+            write_json(&root.join("history").join(format!("{key}.json")), &record).unwrap();
+            record
+        };
+        let mut selected = original.clone();
+        for i in 1..=20 {
+            selected = publish_with_origins(&selected, pair(&format!("v2.0.{i}")), None).after;
+        }
+        assert_eq!(
+            instruction_release(&root, &selected).unwrap(),
+            Some(original.current.tag.clone())
+        );
+        let mut newer = selected.current.clone();
+        newer.instructions = later.current.instructions;
+        newer.tag = "v3.0.0".into();
+        let mut last = publish_with_origins(&selected, newer, None);
+        for expected in ["v1.2.0-beta.1", "v3.0.0", "v1.2.0-beta.1"] {
+            last = publish_with_origins(&last.after, last.before.current.clone(), Some(&last));
+            assert_eq!(
+                instruction_release(&root, &last.after).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        let path = root
+            .join("backups")
+            .join(&last.id)
+            .join("instruction-releases.json");
+        let mut damaged: Value = super::super::storage::json(&path).unwrap();
+        damaged["transaction"] = json!("different");
+        write_json(&path, &damaged).unwrap();
+        assert!(instruction_release(&root, &last.after).is_err());
+    }
 }

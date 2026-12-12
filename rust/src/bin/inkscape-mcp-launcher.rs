@@ -200,6 +200,7 @@ fn run(options: &Options) -> Result<Value> {
         }
         "manager-online-check" => {
             return inkscape_mcp_rust::update::manager_release::check(
+                root,
                 &inkscape_mcp_rust::update::manager_app::current_app()?,
                 &Https::new()?,
                 options.channel.as_deref().unwrap_or("stable"),

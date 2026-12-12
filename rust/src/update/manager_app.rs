@@ -224,24 +224,7 @@ fn sync_stage(app: &Path) -> Result<()> {
     Ok(())
 }
 fn preserves_selection(root: &Path, manifest: &release::Manifest) -> Result<()> {
-    // Missing/damaged metadata is never repaired or replaced by this check.
-    for name in ["active.json", "settings.json"] {
-        if let Ok(metadata) = json::<Value>(&root.join(name))
-            && let Some(format) = metadata["format"].as_u64()
-            && format != u64::from(manifest.component_format)
-        {
-            return Err("The target Manager/bootstrap cannot preserve the saved component/settings/selector format. No components were changed.".into());
-        }
-    }
-    // Deserialize the retained contract without imposing the *old* coordinator's
-    // FORMAT. Compatibility must be decided by the verified target's format.
-    if let Ok(selected) = json::<super::install::Selector>(&root.join("active.json")) {
-        manifest.preserves_pair(&selected.current)?;
-        if let Some(previous) = &selected.previous {
-            manifest.preserves_pair(previous)?;
-        }
-    }
-    Ok(())
+    release::RetainedSelection::read(root).check(manifest)
 }
 
 /// Explicit staging only. Downloads do not change selected components or profiles.
@@ -256,8 +239,9 @@ pub fn prepare_online(
         return Err("Install this Manager application before updating it online.".into());
     }
     verify(&source)?;
-    let manifest = release::discover_newer(transport, channel, major, &release::info(&source)?)?
-        .ok_or("No Manager update on this channel.")?;
+    let manifest =
+        release::discover_newer(root, transport, channel, major, &release::info(&source)?)?
+            .ok_or("No Manager update on this channel.")?;
     if !release::eligible(&manifest, &release::info(&source)?) {
         return Err("No newer Manager build on this channel.".into());
     }

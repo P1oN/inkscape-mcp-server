@@ -128,12 +128,34 @@ pub fn discover_compatible(
 ) -> Result<ReleaseManifest> {
     discover_inner(transport, channel, version, Some(os_major))
 }
-fn discover_inner(
+pub(super) fn distribution_version(tag: &str) -> Option<semver::Version> {
+    semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
+}
+
+pub(super) enum Feed {
+    Manager,
+    Components,
+}
+#[derive(Eq, PartialEq)]
+pub(super) struct Candidate {
+    pub version: Option<semver::Version>,
+    pub tag: String,
+    pub prerelease: bool,
+}
+
+/// GitHub list order can differ from version order, including across pages.
+/// Keep only small identities, then fetch and verify manifests newest first.
+pub(super) fn candidates(
     transport: &impl Transport,
     channel: &str,
     version: Option<&str>,
-    os_major: Option<u32>,
-) -> Result<ReleaseManifest> {
+    feed: Feed,
+) -> Result<Vec<Candidate>> {
+    let asset = match feed {
+        Feed::Manager => super::manager_release::ASSET,
+        Feed::Components => MANIFEST_ASSET,
+    };
+    let mut candidates = Vec::new();
     if !matches!(channel, "stable" | "prerelease") {
         return Err("channel must be stable or prerelease".into());
     }
@@ -147,12 +169,16 @@ fn discover_inner(
         )?;
         let releases: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let releases = releases.as_array().ok_or("invalid GitHub release list")?;
+        if releases.len() > 100 {
+            return Err("release page exceeds the requested limit".into());
+        }
         for release in releases {
             let tag = release["tag_name"].as_str().ok_or("release tag missing")?;
             let prerelease = release["prerelease"]
                 .as_bool()
                 .ok_or("release channel missing")?;
             if release["draft"] != false
+                || (matches!(feed, Feed::Manager) && release["immutable"] != true)
                 || (channel == "stable" && prerelease)
                 || version.is_some_and(|v| v != tag)
             {
@@ -163,38 +189,66 @@ fn discover_inner(
                 .as_array()
                 .ok_or("release assets missing")?
                 .iter()
-                .any(|a| a["name"] == MANIFEST_ASSET)
+                .any(|a| a["name"] == asset)
             {
                 if version == Some(tag) {
                     return Err("selected old release has no update manifest; use its documented manual installation".into());
                 }
                 continue;
             }
-            let bytes = transport.get(&asset_url(tag, MANIFEST_ASSET)?, 128 * 1024)?;
-            let manifest: ReleaseManifest = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("invalid update manifest: {e}"))?;
-            if manifest.tag != tag || manifest.prerelease != prerelease {
-                return Err("release manifest identity/channel mismatch".into());
+            if !identifier(tag) {
+                return Err("unsafe release tag/asset".into());
             }
-            // Malformed identities/checksums are errors, never a reason to skip
-            // validation. A valid release requiring another target/interface can
-            // be skipped in automatic discovery, but explicit selection explains it.
-            if let Some(os_major) = os_major {
-                manifest.validate_metadata()?;
-                if let Err(error) =
-                    manifest.compatible(std::env::consts::OS, std::env::consts::ARCH, os_major)
-                {
-                    if version.is_some() {
-                        return Err(error);
-                    }
-                    continue;
-                }
+            candidates.push(Candidate {
+                version: distribution_version(tag),
+                tag: tag.into(),
+                prerelease,
+            });
+            if version.is_some() {
+                return Ok(candidates);
             }
-            return Ok(manifest);
         }
         if releases.len() < 100 {
             break;
         }
+    }
+    // Non-versioned legacy tags remain in publication order after SemVer releases.
+    candidates.sort_by(|a, b| b.version.cmp(&a.version));
+    candidates.dedup();
+    Ok(candidates)
+}
+
+fn discover_inner(
+    transport: &impl Transport,
+    channel: &str,
+    version: Option<&str>,
+    os_major: Option<u32>,
+) -> Result<ReleaseManifest> {
+    for Candidate {
+        tag, prerelease, ..
+    } in candidates(transport, channel, version, Feed::Components)?
+    {
+        let bytes = transport.get(&asset_url(&tag, MANIFEST_ASSET)?, 128 * 1024)?;
+        let manifest: ReleaseManifest =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid update manifest: {e}"))?;
+        if manifest.tag != tag || manifest.prerelease != prerelease {
+            return Err("release manifest identity/channel mismatch".into());
+        }
+        // Malformed identities/checksums are errors, never a reason to skip
+        // validation. A valid release requiring another target/interface can
+        // be skipped in automatic discovery, but explicit selection explains it.
+        if let Some(os_major) = os_major {
+            manifest.validate_metadata()?;
+            if let Err(error) =
+                manifest.compatible(std::env::consts::OS, std::env::consts::ARCH, os_major)
+            {
+                if version.is_some() {
+                    return Err(error);
+                }
+                continue;
+            }
+        }
+        return Ok(manifest);
     }
     Err("no compatible update release found on the selected channel".into())
 }
