@@ -69,6 +69,14 @@ impl Lock {
         Self::acquire_wait(root, Duration::ZERO)
     }
     pub fn acquire_wait(root: &Path, timeout: Duration) -> Result<Self> {
+        let lock = Self::for_removal(root, timeout)?;
+        // Even staging an unrelated operation changes the reviewed inventory.
+        if super::uninstall::interrupted(root)? {
+            return Err("Removal was interrupted. Open the installed Manager and choose Restore connection before continuing.".into());
+        }
+        Ok(lock)
+    }
+    pub(super) fn for_removal(root: &Path, timeout: Duration) -> Result<Self> {
         guarded(root)?;
         let path = root.join("update.lock");
         Self::at(&path, timeout)

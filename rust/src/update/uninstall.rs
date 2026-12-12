@@ -171,6 +171,10 @@ fn prepare(root: &Path, inspect: &impl Fn(&Path, &Settings) -> Result<Clients>) 
     Err("No unused private removal archive location available.".into())
 }
 
+pub(super) fn interrupted(root: &Path) -> Result<bool> {
+    vacant(&root.join(recovery::JOURNAL)).map(|empty| !empty)
+}
+
 pub fn review(root: &Path) -> Result<Value> {
     review_with(root, &clients::inspect)
 }
@@ -341,7 +345,7 @@ fn apply_with(
         return Err("A matching removal review is required.".into());
     }
     state::check_lock(root)?;
-    let _lock = Lock::acquire(root)?;
+    let _lock = Lock::for_removal(root, std::time::Duration::ZERO)?;
     if !vacant(&root.join(recovery::JOURNAL))? {
         return recovery::apply(root, review_id, inspect);
     }

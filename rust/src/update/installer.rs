@@ -489,6 +489,10 @@ pub fn inspect(root: &Path) -> Result<Value> {
         result["manager_update_error"] = json!(error);
     }
     result["manager_update_recovered"] = json!(manager_recovery_complete(root));
+    if super::uninstall::interrupted(root)? {
+        result["removal_recovery_required"] = json!(true);
+        result["recovery_required"] = json!(true);
+    }
     let (selection, configured_engine) = inspect_profile(root, &mut result);
     if result["state"] == "not_installed" && !candidates.is_empty() {
         result["state"] = json!("legacy_found");
@@ -529,6 +533,11 @@ pub fn inspect_legacy(root: &Path, source: &Path) -> Result<Value> {
     Ok(result)
 }
 fn skill_owned(root: &Path, skill: &Path, settings: &Settings) -> Result<bool> {
+    // A later client connection must not reclaim a customized skill left by
+    // an older installation at this same location.
+    if !settings.skills.iter().any(|registered| registered == skill) {
+        return Ok(false);
+    }
     let marker = skill.join(".inkscape-mcp-owner");
     if !present(&marker) {
         return Ok(false);
@@ -1442,11 +1451,7 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
             add(root, &base, &mut changes, config, after.as_bytes(), false)?;
             registrations.push(name);
         }
-        // An edited skill left by a previous removal can carry the same root
-        // marker. A fresh installation has no authority to adopt it by path.
-        let owned = stale
-            || ((installed || request.legacy_source.is_some())
-                && skill_owned(root, &skill, &settings)?);
+        let owned = stale || skill_owned(root, &skill, &settings)?;
         if owned || !present(&skill) {
             let skill_before = if present(&skill) {
                 inventory(&skill, 16 * 1024 * 1024)?
@@ -1940,14 +1945,17 @@ mod tests {
         let skill = root.join("custom-skill");
         mkdir(&skill).unwrap();
         write(&skill.join("SKILL.md"), b"user content").unwrap();
-        let settings = Settings {
+        let mut settings = Settings {
             format: 1,
             legacy_skill_owner: root.join("legacy"),
             environment: BTreeMap::new(),
-            skills: Vec::new(),
+            skills: vec![root.join("other-client/skills/inkscape-mcp")],
         };
         assert!(!skill_owned(&root, &skill, &settings).unwrap());
         let marker = skill.join(".inkscape-mcp-owner");
+        write(&marker, root.to_str().unwrap().as_bytes()).unwrap();
+        assert!(!skill_owned(&root, &skill, &settings).unwrap());
+        settings.skills.push(skill.clone());
         for (owner, expected) in [
             (root.join("foreign"), false),
             (root.clone(), true),

@@ -342,6 +342,15 @@ fn run(options: &Options) -> Result<Value> {
         _ => {}
     }
     if options.action == "disconnect" {
+        let _lock = if root
+            .join("update.lock")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            Some(Lock::acquire(root)?)
+        } else {
+            None
+        };
         inkscape_mcp_rust::client_management::disconnect_binding(
             options
                 .client

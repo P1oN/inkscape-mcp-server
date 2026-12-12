@@ -3,6 +3,7 @@
 use super::super::{
     install::{self, Settings},
     instructions::{Instructions, guarded},
+    manager_release as manager,
     manifests::{FileIdentity, Result, hash, identifier},
     storage,
 };
@@ -15,6 +16,14 @@ use std::{
 
 pub(super) fn idle(root: &Path) -> Result<()> {
     const BUSY: &str = "Close active Inkscape MCP connections and try again. The installation is still in use or running processes could not be checked.";
+    // Process discovery excludes the calling helper. Unlike bin/inkscape-mcp,
+    // a helper inside the migrated app must never archive its own bundle.
+    if std::env::current_exe()
+        .map_err(|_| BUSY)?
+        .starts_with(root.join(manager::APP))
+    {
+        return Err(BUSY.into());
+    }
     #[cfg(target_os = "macos")]
     super::super::manager_app::idle(root).map_err(|_| BUSY.to_string())?;
     #[cfg(target_os = "linux")]
@@ -105,6 +114,8 @@ fn allowed(name: &str, directory: bool) -> bool {
             | "backups"
             | "runtime-verification",
         ] => directory,
+        // installation() proves this is the exact copy made by migrate.
+        [manager::APP, rest @ ..] => directory || !rest.is_empty(),
         ["bin", "inkscape-mcp" | "inkscape-mcp-launcher"] => !directory,
         ["history", record] => !directory && record.strip_suffix(".json").is_some_and(hash),
         ["runtime-verification", build] => directory && identifier(build),
@@ -155,11 +166,17 @@ pub(super) fn stamp(root: &Path) -> Result<FileIdentity> {
             ));
         }
         if m.is_dir() {
+            let mut empty = true;
             for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                empty = false;
                 if entries.len() + pending.len() >= 50_000 {
                     return Err("Installation exceeds the removal review limit.".into());
                 }
                 pending.push(entry.map_err(|e| e.to_string())?.path());
+            }
+            // copy_tree only creates parents of inventoried files.
+            if empty && relative.starts_with(manager::APP) {
+                return Err("Unexpected empty folder in the migrated Manager.".into());
             }
         }
         entries.insert(
@@ -192,6 +209,49 @@ fn directories(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+// CLI migration copied the packaged Manager beside bin/. Its original may be
+// in a retained runtime after updates. Never infer ownership from the name.
+fn verify_migrated_manager(root: &Path, settings: &Settings, runtimes: &[PathBuf]) -> Result<()> {
+    const UNKNOWN: &str = "The Manager in the installation differs from the migrated copy. Keep it safe and review it before removal.";
+    let app = root.join(manager::APP);
+    if super::vacant(&app)? {
+        return Ok(());
+    }
+    let files = storage::inventory(&app, 16 * 1024 * 1024)?;
+    if settings.legacy_skill_owner == root
+        || !files.contains_key(manager::EXECUTABLE)
+        || manager::info(&app)?
+            .get("CFBundleIdentifier")
+            .map(String::as_str)
+            != Some(manager::BUNDLE)
+        || metadata(&app.join(manager::EXECUTABLE))?.mode() & 0o100 == 0
+        || metadata(&app.join(manager::HELPER))?.mode() & 0o100 == 0
+    {
+        return Err(UNKNOWN.into());
+    }
+    let relative = Path::new("management").join(manager::APP);
+    'candidate: for runtime in runtimes {
+        let original = runtime.join(&relative);
+        if super::vacant(&original)? {
+            continue;
+        }
+        let package: serde_json::Value =
+            storage::json(&crate::runtime_layout::library(runtime).join("package.json"))?;
+        if package["management_app"].as_str() != relative.to_str()
+            || storage::inventory(&original, 1024 * 1024 * 1024)? != files
+        {
+            continue;
+        }
+        for file in files.keys() {
+            if metadata(&original.join(file))?.mode() != metadata(&app.join(file))?.mode() {
+                continue 'candidate;
+            }
+        }
+        return Ok(());
+    }
+    Err(UNKNOWN.into())
+}
+
 pub(super) fn installation(root: &Path) -> Result<(Settings, String)> {
     if super::super::manager_app::pending_preparation(root)? {
         return Err(
@@ -217,12 +277,13 @@ pub(super) fn installation(root: &Path) -> Result<(Settings, String)> {
     // Retained releases must still be managed bundles, not arbitrary folders
     // someone placed beside the selected version.
     let current = install::runtime_path(root, &active.current)?;
-    for path in directories(&root.join("runtime"))? {
-        if path != current {
+    let runtimes = directories(&root.join("runtime"))?;
+    for path in &runtimes {
+        if *path != current {
             let expected: BTreeMap<String, FileIdentity> = storage::json(&path.join("FILES.json"))?;
-            let mut actual = storage::inventory(&path, 1024 * 1024 * 1024)?;
+            let mut actual = storage::inventory(path, 1024 * 1024 * 1024)?;
             actual.remove("FILES.json");
-            let library = crate::runtime_layout::library(&path);
+            let library = crate::runtime_layout::library(path);
             let metadata: serde_json::Value = storage::json(&library.join("package.json"))?;
             if actual != expected
                 || metadata["build_info"]["build_id"].as_str()
@@ -232,6 +293,7 @@ pub(super) fn installation(root: &Path) -> Result<(Settings, String)> {
             }
         }
     }
+    verify_migrated_manager(root, &settings, &runtimes)?;
     for path in directories(&root.join("instructions"))? {
         let bundle = Instructions::load(&path)?;
         if !path

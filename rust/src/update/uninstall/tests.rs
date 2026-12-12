@@ -454,6 +454,12 @@ fn each_interrupted_removal_boundary_requires_a_separate_recovery_review() {
         let original = inventory(&f.home, 8 * 1024 * 1024).unwrap();
         let removal = interrupted(&f, boundary);
         let interrupted = inventory(&f.home, 8 * 1024 * 1024).unwrap();
+        assert!(
+            Lock::acquire(&f.root)
+                .err()
+                .unwrap()
+                .contains("Removal was interrupted")
+        );
         let review = f.review().unwrap();
         assert_eq!(review["recovery_required"], true);
         assert_eq!(review["archive"], removal["archive"]);
@@ -472,6 +478,7 @@ fn each_interrupted_removal_boundary_requires_a_separate_recovery_review() {
         assert_eq!(result["recovered"], true);
         assert_eq!(result["uninstalled"], false);
         assert!(!f.root.join(recovery::JOURNAL).exists());
+        drop(Lock::acquire(&f.root).unwrap());
         assert!(f.apply(&review).is_err());
         for (path, identity) in &original {
             assert_eq!(
@@ -555,4 +562,117 @@ fn interrupted_removal_never_uses_a_replaced_archive_root_profile_or_skill() {
             "{scenario}"
         );
     }
+}
+
+fn migrated_manager(f: &Fixture, retained: bool) -> PathBuf {
+    use crate::update::manager_release as manager;
+    let settings = f.root.join("settings.json");
+    let mut saved: Settings = storage::json(&settings).unwrap();
+    saved.legacy_skill_owner = f.home.join("source");
+    write_json(&settings, &saved).unwrap();
+    let mut runtime = f.root.join("runtime/test-build");
+    if retained {
+        let older = f.root.join("runtime/migrated");
+        storage::copy_tree(&runtime, &older, 1024 * 1024).unwrap();
+        runtime = older;
+    }
+    let relative = Path::new("management").join(manager::APP);
+    let original = runtime.join(&relative);
+    for name in [manager::EXECUTABLE, manager::HELPER] {
+        let path = original.join(name);
+        mkdir(path.parent().unwrap()).unwrap();
+        installer::apply_file(&path, b"synthetic executable", 0o700).unwrap();
+    }
+    write(&original.join("Contents/Info.plist"), br#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.inkscape-mcp.manager</string></dict></plist>"#).unwrap();
+    write_json(
+        &runtime.join("libexec/inkscape-mcp/package.json"),
+        &json!({"build_info":{"build_id":runtime.file_name().unwrap().to_str().unwrap(),"revision":"unknown"},"management_app":relative}),
+    ).unwrap();
+    let mut files = inventory(&runtime, 1024 * 1024).unwrap();
+    files.remove("FILES.json");
+    write_json(&runtime.join("FILES.json"), &files).unwrap();
+    let app = f.root.join(manager::APP);
+    storage::copy_tree(&original, &app, 16 * 1024 * 1024).unwrap();
+    app
+}
+
+#[test]
+fn migrated_manager_requires_a_matching_current_or_retained_package() {
+    for retained in [false, true] {
+        let f = Fixture::new();
+        let app = migrated_manager(&f, retained);
+        let files = inventory(&app, 1024 * 1024).unwrap();
+        let plan = f.review().unwrap();
+        f.apply(&plan).unwrap();
+        let archived = Path::new(plan["archive"].as_str().unwrap())
+            .join("installation")
+            .join(app.file_name().unwrap());
+        assert_eq!(inventory(&archived, 1024 * 1024).unwrap(), files);
+    }
+}
+
+#[test]
+fn migrated_manager_never_authorizes_a_changed_or_unrelated_bundle() {
+    use crate::update::manager_release as manager;
+    for scenario in [
+        "added",
+        "empty",
+        "changed",
+        "permissions",
+        "link",
+        "unrelated",
+        "unverified",
+    ] {
+        let f = Fixture::new();
+        let app = migrated_manager(&f, true);
+        let stale = f.review().unwrap();
+        match scenario {
+            "added" => write(&app.join("notes.svg"), b"keep").unwrap(),
+            "empty" => mkdir(&app.join("personal")).unwrap(),
+            "changed" => write(&app.join(manager::EXECUTABLE), b"changed").unwrap(),
+            "permissions" => {
+                fs::set_permissions(app.join(manager::HELPER), fs::Permissions::from_mode(0o755))
+                    .unwrap()
+            }
+            "link" => symlink(f.home.join("drawings"), app.join("personal")).unwrap(),
+            "unrelated" => {
+                let path = f.root.join("settings.json");
+                let mut settings: Settings = storage::json(&path).unwrap();
+                settings.legacy_skill_owner = f.root.clone();
+                write_json(&path, &settings).unwrap();
+            }
+            "unverified" => write(&f.root.join("runtime/migrated/FILES.json"), b"{}").unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(f.review().is_err(), "{scenario}");
+        assert!(f.apply(&stale).is_err(), "{scenario}");
+        assert!(app.is_dir() && f.skill.is_dir());
+        assert!(!Path::new(stale["archive"].as_str().unwrap()).exists());
+    }
+}
+
+#[test]
+fn migrated_manager_helper_cannot_archive_its_own_application() {
+    const CASE: &str = "INKSCAPE_TEST_MIGRATED_HELPER";
+    if let Some(root) = std::env::var_os(CASE) {
+        assert!(state::idle(Path::new(&root)).is_err());
+        return;
+    }
+    let f = Fixture::new();
+    let helper = f
+        .root
+        .join(crate::update::manager_release::APP)
+        .join(crate::update::manager_release::HELPER);
+    mkdir(helper.parent().unwrap()).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    let status = Command::new(helper)
+        .env_clear()
+        .env(CASE, &f.root)
+        .args([
+            "--exact",
+            "update::uninstall::tests::migrated_manager_helper_cannot_archive_its_own_application",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

@@ -124,6 +124,10 @@ int main(void) {@autoreleasepool {
     [manager applyInspection:@{@"state":@"damaged",@"profile_present":@YES,@"repair_kind":@"unavailable",@"clients":@[],@"candidates":@[]}];
     manager.lastArguments=nil;[manager install:nil];
     require(manager.hasInstallation && !manager.installButton.enabled && !manager.lastArguments,@"damaged profile entered fresh installation");
+    [manager applyInspection:@{@"state":@"installed",@"installed":installed,@"recovery_required":@YES,@"removal_recovery_required":@YES,@"clients":@[]}];
+    [manager recover:nil];
+    require(!manager.installButton.enabled && !manager.recoverButton.hidden && [manager.lastArguments isEqual:@[@"uninstall"]],
+            @"interrupted removal must offer a read-only recovery review before any other changes");
     [manager applyInspection:@{@"state":@"damaged",@"recovery_required":@YES,@"clients":@[],@"candidates":@[]}];
     require(!manager.workspace && !manager.installButton.enabled,@"recovery reused a different workspace or enabled install");
     require(manager.checkButton.enabled && !manager.rollbackButton.enabled && !manager.recoverButton.hidden,@"interrupted installation hides recovery or independent Manager check");

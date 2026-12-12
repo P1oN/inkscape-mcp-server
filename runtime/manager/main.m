@@ -97,6 +97,8 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @property BOOL repairRequired;
 @property BOOL inspectingRepair;
 @property BOOL recoveringRemoval;
+@property BOOL removalRecoveryRequired;
+@property BOOL discardingAtStartup;
 @property BOOL inspected;
 @property NSString *completionMessage;
 @property NSString *legacySource;
@@ -201,6 +203,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
     for(NSButton *button in self.updateButtons)button.enabled=components;
     self.rollbackButton.enabled=components && self.rollbackAvailable;
     self.recoverButton.hidden=!self.recoveryRequired && ![@[@"failed",@"damaged"] containsObject:self.state ?: @""];
+    self.recoverButton.title=self.removalRecoveryRequired ? @"Restore connection…" : @"Recover / retry";
     self.progress.hidden=idle;[self refreshManagerControls];
     self.channelHint.stringValue=self.channel.indexOfSelectedItem==0 ? @"Stable releases are recommended for everyday use." : @"Prereleases include preview features and may be less stable.";
     NSString *hint=@"Codex uses one shared configuration for the desktop app and CLI.";
@@ -352,7 +355,7 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 - (void)selectPath:(NSString *)path {
     [self invalidateCheck];self.completionMessage=nil;self.inspected=NO;
     self.hasInstallation=NO;self.installedComponents=nil;self.updateHistory=nil;self.rollbackAvailable=NO;
-    self.componentsExpanded=NO;self.repairKind=nil;self.inspectingRepair=NO;
+    self.componentsExpanded=NO;self.repairKind=nil;self.inspectingRepair=NO;self.removalRecoveryRequired=NO;
     self.clientDiscovery=nil;self.recoveryRequired=NO;self.repairRequired=NO;self.managerRecoveryRequired=NO;
     self.installed.stringValue=@"Installation has not been verified yet.";
     self.available.stringValue=@"Check the selected installation first.";
@@ -426,7 +429,15 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     if(![self confirmRollback] || self.generation!=generation)return;
     [self backToConnection:sender];[self run:@[@"rollback"] request:nil];
 }
-- (void)recover:(id)sender {self.managerFailureBeforeActivation=NO;if([[NSFileManager defaultManager] fileExistsAtPath:self.installation])[self run:@[@"install-recover"] request:nil];else [self inspect];}
+- (void)recover:(id)sender {
+    self.managerFailureBeforeActivation=NO;
+    if(self.removalRecoveryRequired){
+        if(self.running || self.legacySource || self.preparation || self.managerReview)return;
+        self.removalIncludesApp=NO;
+        [self run:@[@"uninstall"] request:nil];
+    }else if([[NSFileManager defaultManager] fileExistsAtPath:self.installation])[self run:@[@"install-recover"] request:nil];
+    else [self inspect];
+}
 - (void)update:(NSArray *)options {NSMutableArray *args=[NSMutableArray arrayWithObjects:@"update",@"--check",nil];[args addObjectsFromArray:options];[args addObjectsFromArray:@[@"--channel",self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease"]];[self run:args request:nil];}
 - (void)invalidateCheck {
     self.managerOffer=nil;self.managerReview=nil;self.updateAvailable=NO;
@@ -636,12 +647,14 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
             BOOL ok=!timedOut && !task.terminationStatus && [discard[@"manager_cancelled"] isEqual:@YES] &&
                 [discard[@"preparation_id"] isEqual:arguments.lastObject];
             BOOL quit=self.quitAfterDiscard;self.quitAfterDiscard=NO;
+            BOOL inspectAfter=self.discardingAtStartup;self.discardingAtStartup=NO;
             NSString *failure=self.discardFailure;self.discardFailure=nil;
             if(!ok){
                 self.reviewOffer=nil;
                 [self failManagerUpdate:@"Installation was cancelled. Manager couldn’t safely remove the temporary copy."];
             }else if(failure)[self failManagerUpdate:failure];
             else if(quit)[NSApp terminate:nil];
+            else if(inspectAfter)[self inspect];
             else if([arguments.firstObject isEqual:@"manager-online-cancel"])[self finishCancelledReview];
             else [NSApp terminate:nil];
             return;
@@ -663,7 +676,21 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:result];return;}
         if([arguments containsObject:@"manager-prepare"]){
             self.otherManagerApplication=[result[@"other_manager_application"] isKindOfClass:NSString.class] ? result[@"other_manager_application"] : nil;
-            if([result[@"manager_ready"] boolValue]){if([result[@"manager_update_completed"] boolValue])self.managerOutcome=@"updated";self.pendingRuntimeWarning=[result[@"runtime_warning"] isKindOfClass:NSString.class] ? result[@"runtime_warning"] : nil;[self inspect];return;}
+            if([result[@"manager_ready"] boolValue]){
+                if([result[@"manager_update_completed"] boolValue])self.managerOutcome=@"updated";
+                self.pendingRuntimeWarning=[result[@"runtime_warning"] isKindOfClass:NSString.class] ? result[@"runtime_warning"] : nil;
+                NSDictionary *pending=result[@"pending_manager_update"];
+                if([pending isKindOfClass:NSDictionary.class] && [pending[@"preparation_id"] isKindOfClass:NSString.class] &&
+                   [[NSUUID alloc] initWithUUIDString:pending[@"preparation_id"]]){
+                    NSAlert *alert=[NSAlert new];alert.messageText=@"An earlier Manager update is waiting";
+                    alert.informativeText=@"Discard the temporary copy to check for a newer version. Your installed version will stay in place.";
+                    [alert addButtonWithTitle:@"Keep for later"];[alert addButtonWithTitle:@"Discard pending update"];
+                    if([alert runModal]==NSAlertSecondButtonReturn){
+                        self.discardingAtStartup=YES;[self discardManagerPreparation:pending online:YES];return;
+                    }
+                }
+                [self inspect];return;
+            }
             BOOL replacing=[result[@"replaces_existing_manager"] boolValue];
             NSString *destination=[result[@"manager_application"] stringByAbbreviatingWithTildeInPath];
             NSAlert *review=[NSAlert new];
@@ -756,6 +783,8 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
     self.installedComponents=result[@"installed"];self.managerRecoveryRequired=[result[@"manager_recovery_required"] boolValue];
     self.hasInstallation=result[@"installed"]!=nil;self.recoveryRequired=[result[@"recovery_required"] boolValue];self.configurationChanged=NO;self.updateAvailable=NO;self.clientDiscovery=result[@"clients"];
     self.repairKind=[result[@"repair_kind"] isKindOfClass:NSString.class] ? result[@"repair_kind"] : nil;
+    self.removalRecoveryRequired=[result[@"removal_recovery_required"] isEqual:@YES];
+    if(self.removalRecoveryRequired)self.legacySource=nil;
     if([result[@"profile_present"] isEqual:@YES])self.hasInstallation=YES;
     self.preparation=nil;self.repairRequired=([result[@"state"] isEqual:@"damaged"] || self.repairKind.length) && !self.recoveryRequired;
     if(self.repairRequired && self.legacySource)self.repairKind=@"unavailable";
@@ -794,6 +823,11 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
     [self setPhase:self.recoveryRequired || self.repairRequired ? @"damaged" : completion && self.configuring ? @"completed" : result[@"state"] ?: @"not_installed" message:message];
     if([result[@"manager_update_recovered"] boolValue])self.managerOutcome=@"restored";
     if(self.startupFailure && [self.managerOutcome isEqual:@"restored"]){self.managerWarning=self.startupFailure;self.startupFailure=nil;}
+    if(self.removalRecoveryRequired){
+        [self showManagerPage:nil];
+        [self setPhase:@"damaged" message:@"Uninstall was interrupted. Review and restore your previous connection before continuing."];
+        return;
+    }
     if(self.managerRecoveryRequired){self.managerFailure=self.startupFailure ?: result[@"manager_update_error"];self.startupFailure=nil;[self showManagerPage:@"recovery"]; }
     else if(self.startupFailure){NSString *failure=self.startupFailure;self.startupFailure=nil;[self failManagerUpdate:failure];}
     else if(self.managerOutcome && !explicitRepair){if([result[@"manager_update_error"] isKindOfClass:NSString.class])self.managerWarning=result[@"manager_update_error"];[self showManagerPage:@"settings"];}

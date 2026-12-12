@@ -252,9 +252,10 @@ Removal moves the installation and unchanged managed skills to a private sibling
 directory and saves the previous client configurations there. Keep this backup private.
 Drawings, unrelated bindings, customized skills and source checkouts stay in place.
 A fresh install leaves a preserved skill alone even at the same installation path.
-Unrecognized files in the installation, including a legacy embedded Manager, block
-removal. A damaged launcher must be repaired first. If removal was interrupted,
-open **Uninstall…** again. A review with `recovery_required` offers only to restore
+Unrecognized files in the installation block removal. A migrated Manager must match
+the verified copy in a retained Runtime. A damaged launcher must be repaired first.
+If removal was interrupted, reopen the installed Manager and choose
+**Restore connection…**. A review with `recovery_required` offers only to restore
 the interrupted connection. A subsequent removal needs a new review.
 
 ## Asset production and publication

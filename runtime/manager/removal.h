@@ -11,7 +11,7 @@
     return identifier;
 }
 - (void)helperLaunchFailed:(NSString *)message manager:(BOOL)manager removal:(BOOL)removal {
-    self.quitAfterDiscard=NO;self.discardFailure=nil;
+    self.quitAfterDiscard=NO;self.discardFailure=nil;self.discardingAtStartup=NO;
     if(removal)[self removalFailed:message];
     else if(manager)[self failManagerUpdate:message];
     else [self setPhase:@"failed" message:message];
@@ -94,11 +94,16 @@
 - (void)finishRemovalStep:(NSDictionary *)plan arguments:(NSArray *)args {
     if(args.count==1){
         if(![self validRemovalReview:plan]){[self removalFailed:@"Manager couldn’t verify the removal plan."];return;}
+        if(self.removalRecoveryRequired && ![plan[@"recovery_required"] isEqual:@YES]){
+            [self inspect];return;
+        }
         if(![plan[@"can_apply"] isEqual:@YES] || ![plan[@"active_connections"] isEqual:@NO]){
             NSAlert *busy=[NSAlert new];busy.messageText=@"Close active connections first";
             busy.informativeText=@"Quit the AI apps using Inkscape MCP, then try again. You can keep Inkscape open.";
             [busy addButtonWithTitle:@"Cancel"];[busy addButtonWithTitle:@"Check again"];
-            if([busy runModal]==NSAlertSecondButtonReturn)[self uninstallConnection:nil];
+            if([busy runModal]==NSAlertSecondButtonReturn){
+                if(self.removalRecoveryRequired)[self recover:nil];else [self uninstallConnection:nil];
+            }
             else [self setPhase:@"ready" message:@"No changes made."];
             return;
         }
@@ -116,7 +121,7 @@
         [self removalFailed:@"Manager couldn’t verify the result."];return;
     }
     if(self.recoveringRemoval){
-        self.recoveringRemoval=NO;
+        self.recoveringRemoval=NO;self.removalRecoveryRequired=NO;
         self.completionMessage=@"Previous connection restored. Reconnect your MCP client.";
         [self showManagerPage:nil];[self inspect];return;
     }

@@ -221,6 +221,62 @@ pub enum PreparationKind {
     Online,
 }
 
+/// Read-only startup hint. No activation token is returned, and cancellation
+/// still loads and verifies the complete plan under both locks. A damaged
+/// record must never prevent the installed Manager from opening.
+pub(super) fn pending_update(root: &Path, source: &Path) -> Option<Value> {
+    let plan = pending_plan(root).ok()??;
+    pending_update_from(root, source, &plan)
+}
+
+fn pending_update_from(root: &Path, source: &Path, plan: &Plan) -> Option<Value> {
+    let online = plan.online.as_ref()?;
+    if plan.source != source
+        || plan.target != source
+        || !uuid::Uuid::parse_str(&plan.id).is_ok_and(|uuid| uuid.to_string() == plan.id)
+        || !absent(&plan.backup)
+        || online.manifest.files != plan.after
+    {
+        return None;
+    }
+    online.manifest.validate().ok()?;
+    directory(&plan.stage).ok()?;
+    no_other_transaction(root).ok()?;
+    cancellation_receipts(root, plan).ok()?;
+    Some(json!({"preparation_id":plan.id,"tag":online.manifest.tag}))
+}
+
+fn cancellation_receipts(root: &Path, plan: &Plan) -> Result<()> {
+    let id = plan.id.as_str();
+    let recovery = root.join("manager-recovery.json");
+    for receipt in [&recovery, &root.join("manager-last.json")] {
+        if !absent(receipt) {
+            regular(receipt)?;
+        }
+    }
+    // An online rollback can be reviewed again. Its signed stage may be
+    // discarded only after a fresh, matching prepared outcome below.
+    let recovered = !absent(&recovery)
+        && json::<Value>(&recovery)?["preparation_id"]
+            .as_str()
+            .ok_or(CHANGED)?
+            == id;
+    if plan.online.is_none() && recovered
+        || !absent(&root.join("manager-last.json")) && load(root, "manager-last.json")?.id == id
+    {
+        return Err("A completed or recovered Manager preparation cannot be cancelled.".into());
+    }
+    if let Some(online) = &plan.online {
+        regular(&root.join("manager-outcome.json"))?;
+        if online.profile != profile()?
+            || json::<Value>(&root.join("manager-outcome.json"))? != prepared_receipt(id, recovered)
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
 /// Cancel only the current app's matching unactivated review. In particular,
 /// the online archive, bootstrap backups and the recovery plan are not scratch.
 pub fn cancel_preparation(root: &Path, id: &str, expected: PreparationKind) -> Result<Value> {
@@ -257,34 +313,11 @@ fn cancel_from(
     let dir = directory(&plan.stage)?;
     let prepared = root.join("manager-prepared.json");
     let metadata = regular(&prepared)?;
-    let recovery = root.join("manager-recovery.json");
-    for receipt in [&recovery, &root.join("manager-last.json")] {
-        if !absent(receipt) {
-            regular(receipt)?;
-        }
-    }
-    // An online rollback can be reviewed again. Its signed stage may be
-    // discarded only after a fresh, matching prepared outcome below.
-    let recovered = !absent(&recovery)
-        && json::<Value>(&recovery)?["preparation_id"]
-            .as_str()
-            .ok_or(CHANGED)?
-            == id;
-    if plan.online.is_none() && recovered
-        || !absent(&root.join("manager-last.json")) && load(root, "manager-last.json")?.id == id
-    {
-        return Err("A completed or recovered Manager preparation cannot be cancelled.".into());
-    }
+    cancellation_receipts(root, plan)?;
     regular(&source.join("Contents/Info.plist"))?;
     verify(source)?;
-    if let Some(online) = &plan.online {
+    if plan.online.is_some() {
         idle(&base(root, plan))?;
-        regular(&root.join("manager-outcome.json"))?;
-        if online.profile != profile()?
-            || json::<Value>(&root.join("manager-outcome.json"))? != prepared_receipt(id, recovered)
-        {
-            return Err(CHANGED.into());
-        }
         // Cancellation never needs to execute the downloaded helper.
         regular(&plan.stage.join("Contents/Info.plist"))?;
         verify(&plan.stage)?;

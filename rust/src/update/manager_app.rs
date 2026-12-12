@@ -1231,7 +1231,19 @@ pub fn prepare(root: &Path) -> Result<Value> {
     let parent = parent()?;
     mkdir(&parent)?;
     mkdir(root)?;
-    let _lock = startup_lock(root)?;
+    let _lock = Lock::for_removal(root, std::time::Duration::from_secs(2))?;
+    if super::uninstall::interrupted(root)? {
+        if !installed_location(&source, &parent) {
+            return Err(
+                "Open the installed Manager to restore the interrupted connection first.".into(),
+            );
+        }
+        return Ok(installed_status(
+            &source,
+            &parent,
+            Path::new("/Applications"),
+        ));
+    }
     if let Some(result) = finish_startup(root, &source, &parent)? {
         return Ok(result);
     }
@@ -1241,11 +1253,13 @@ pub fn prepare(root: &Path) -> Result<Value> {
     let _app_lock = Lock::manager(&parent)?;
     let target = parent.join(APP);
     if installed_location(&source, &parent) {
-        return Ok(installed_status(
-            &source,
-            &parent,
-            Path::new("/Applications"),
-        ));
+        let mut status = installed_status(&source, &parent, Path::new("/Applications"));
+        // An interrupted review can outlive the release listing or the selected
+        // update channel. Offer cancellation before contacting GitHub.
+        if let Some(update) = cleanup::pending_update(root, &source) {
+            status["pending_manager_update"] = update;
+        }
+        return Ok(status);
     }
     check_system_copy(&source, &target)?;
     idle(&target)?;
@@ -1266,7 +1280,7 @@ pub fn prepare(root: &Path) -> Result<Value> {
     };
     let after = inventory(&source, 1024 * 1024 * 1024)?;
     if let Some(plan) = pending_plan(root)? {
-        return resume_local(root, &plan, &source, &target, &before, &after);
+        return resume_local(root, plan, &source, &target, &before, &after);
     }
     let id = uuid::Uuid::new_v4().to_string();
     let stage = parent.join(format!(".inkscape-mcp-manager-stage-{id}.app"));
@@ -1296,7 +1310,7 @@ fn local_review(plan: &Plan) -> Value {
 }
 fn resume_local(
     root: &Path,
-    plan: &Plan,
+    mut plan: Plan,
     source: &Path,
     target: &Path,
     before: &Option<BTreeMap<String, FileIdentity>>,
@@ -1304,18 +1318,33 @@ fn resume_local(
 ) -> Result<Value> {
     if plan.online.is_some()
         || plan.target != target
-        || plan.source != source
+        || [source, &plan.source].iter().any(|path| {
+            !path.is_absolute()
+                || path.starts_with(target)
+                || path.starts_with(&plan.stage)
+                || path.starts_with(&plan.backup)
+        })
         || &plan.before != before
         || &plan.after != after
         || !absent(&plan.backup)
         || inventory(&plan.stage, 1024 * 1024 * 1024)? != *after
     {
-        return Err(pending_message(plan));
+        return Err(pending_message(&plan));
     }
     verify(&plan.stage)?;
     idle(&plan.stage)?;
-    require_current_plan(root, plan)?;
-    Ok(local_review(plan))
+    // The DMG or App Translocation path can change. After verifying both
+    // signatures and matching the inventories, rebind only an idle review.
+    // A helper holding the old plan will fail its own require_current_plan.
+    if plan.source != source {
+        idle(&plan.source)?;
+    }
+    require_current_plan(root, &plan)?;
+    if plan.source != source {
+        plan.source = source.into();
+        write_json(&root.join("manager-prepared.json"), &plan)?;
+    }
+    Ok(local_review(&plan))
 }
 #[cfg(any(test, target_os = "macos"))]
 fn finish_relocation(
@@ -1601,7 +1630,7 @@ mod tests {
         write_json(&installation.join("manager-journal.json"), &plan).unwrap();
         (temp, installation, plan)
     }
-    fn coordinated_fixture() -> (tempfile::TempDir, PathBuf, Plan) {
+    pub(super) fn coordinated_fixture() -> (tempfile::TempDir, PathBuf, Plan) {
         let (temp, root, mut plan) = fixture();
         let base = base(&root, &plan);
         mkdir(&base).unwrap();

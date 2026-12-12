@@ -169,7 +169,17 @@ fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans()
     };
     let prepared = root.join("manager-prepared.json");
     write_json(&prepared, &plan).unwrap();
-    let resume = |src: &Path| resume_local(&root, &plan, src, &target, &plan.before, &plan.after);
+    let resume = |src: &Path| {
+        let cached = json::<Plan>(&prepared)?;
+        resume_local(
+            &root,
+            cached,
+            src,
+            &target,
+            &plan.before,
+            &inventory(src, 1024 * 1024)?,
+        )
+    };
     assert_eq!(resume(&source).unwrap()["preparation_id"], id);
     assert_eq!(resume(&source).unwrap()["manager_stage"], json!(stage));
     assert!(resume(&target).is_err());
@@ -204,14 +214,67 @@ fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans()
     assert!(cancel(&id, offline).is_err());
     assert_eq!(inventory(&stage, 1024 * 1024).unwrap(), plan.after);
     write_json(&prepared, &plan).unwrap();
+    // Remounting the same DMG can give it a different path. A changed copy
+    // must not displace the old review, even when the target is unchanged.
+    let remounted = home.join("Remounted.app");
+    fs::rename(&source, &remounted).unwrap();
+    write(&remounted.join("changed"), b"preserve").unwrap();
+    assert!(resume(&remounted).is_err());
+    assert!(resume(&stage).is_err());
+    require_current_plan(&root, &plan).unwrap();
+    fs::remove_file(remounted.join("changed")).unwrap();
+    verify(&remounted).unwrap();
+    assert_eq!(resume(&remounted).unwrap(), local_review(&plan));
+    assert!(require_current_plan(&root, &plan).is_err());
+    let resumed = json::<Plan>(&prepared).unwrap();
+    assert_eq!(resumed.source, remounted);
+    assert!(cancel_from(&root, &resumed, &source, &id, offline).is_err());
     assert_eq!(
-        cancel(&id, offline).unwrap(),
+        cancel_from(&root, &resumed, &remounted, &id, offline).unwrap(),
         json!({"manager_cancelled":true,"preparation_id":id,"stage_removed":true})
     );
     assert!(absent(&stage) && absent(&prepared));
     assert!(require_current_plan(&root, &plan).is_err());
-    assert_eq!(inventory(&source, 1024 * 1024).unwrap(), plan.after);
+    assert_eq!(inventory(&remounted, 1024 * 1024).unwrap(), plan.after);
     assert_eq!(inventory(&target, 1000).unwrap(), plan.before.unwrap());
     assert!(recovery.is_file());
     assert!(!installer::manager_recovery_complete(&root));
+}
+
+#[test]
+fn installed_manager_can_offer_discard_without_looking_up_the_latest_release() {
+    let (_temp, root, mut plan) = super::super::tests::coordinated_fixture();
+    fs::remove_file(root.join("manager-journal.json")).unwrap();
+    plan.id = uuid::Uuid::new_v4().to_string();
+    plan.source = plan.target.clone();
+    plan.after = plan.online.as_ref().unwrap().manifest.files.clone();
+    mark_prepared(&root, &plan).unwrap();
+    // The old review cannot be activated after this change. It is still
+    // eligible for explicit cancellation, even if the release is no longer listed.
+    write(&root.join("settings.json"), b"new settings").unwrap();
+    let expected = json!({"preparation_id": plan.id, "tag":"v2.0.0"});
+    let before = inventory(&root, 512 * 1024).unwrap();
+    assert_eq!(
+        pending_update_from(&root, &plan.source, &plan),
+        Some(expected.clone())
+    );
+    assert!(pending_update_from(&root, &plan.stage, &plan).is_none());
+    assert_eq!(inventory(&root, 512 * 1024).unwrap(), before);
+    write_json(
+        &root.join("manager-recovery.json"),
+        &json!({"state":"recovered","preparation_id":plan.id}),
+    )
+    .unwrap();
+    assert!(pending_update_from(&root, &plan.source, &plan).is_none());
+    mark_prepared(&root, &plan).unwrap();
+    assert_eq!(
+        pending_update_from(&root, &plan.source, &plan),
+        Some(expected)
+    );
+    write_json(
+        &root.join("manager-outcome.json"),
+        &prepared_receipt("other", false),
+    )
+    .unwrap();
+    assert!(pending_update_from(&root, &plan.source, &plan).is_none());
 }
