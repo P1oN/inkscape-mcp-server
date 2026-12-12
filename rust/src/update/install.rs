@@ -141,17 +141,7 @@ fn validate_pair_with_signer(root: &Path, pair: &Pair, verify_signer: bool) -> R
     verify_runtime_inventory(&path, r, verify_signer)?;
     if !verify_signer && crate::runtime_layout::library(&path).ends_with("Contents/Resources") {
         let expected = verification_identity(&path, r)?;
-        let stored: RuntimeVerification = json(&verification_path(root, r, &expected.actor))
-            .map_err(|_| {
-                "runtime signer verification is unavailable; prepare the installation again"
-                    .to_string()
-            })?;
-        if stored != expected {
-            return Err(
-                "runtime signer verification identity differs; prepare the installation again"
-                    .into(),
-            );
-        }
+        verify_receipt(root, r, &expected)?;
     }
     Ok(())
 }
@@ -169,6 +159,14 @@ fn verify_runtime_inventory(
     if actual != expected {
         return Err("runtime file inventory/checksums differ".into());
     }
+    verify_runtime_contents(path, runtime, verify_signer)
+}
+
+pub(super) fn verify_runtime_contents(
+    path: &Path,
+    runtime: &RuntimeManifest,
+    verify_signer: bool,
+) -> Result<()> {
     let library = crate::runtime_layout::library(path);
     let metadata: Value = json(&library.join("package.json"))?;
     if library.ends_with("Contents/Resources") {
@@ -444,6 +442,37 @@ fn verification_path(root: &Path, runtime: &RuntimeManifest, actor: &FileIdentit
         .join(&runtime.build_id)
         .join(format!("{}.json", actor.sha256))
 }
+fn verify_receipt(
+    root: &Path,
+    runtime: &RuntimeManifest,
+    expected: &RuntimeVerification,
+) -> Result<()> {
+    let stored: RuntimeVerification = json(&verification_path(root, runtime, &expected.actor))
+        .map_err(|_| {
+            "runtime signer verification is unavailable; prepare the installation again".to_string()
+        })?;
+    if stored != *expected {
+        return Err(
+            "runtime signer verification identity differs; prepare the installation again".into(),
+        );
+    }
+    Ok(())
+}
+// Diagnostics may be run by a newer Manager. Check the permanent launcher's
+// existing receipt without authorizing either helper or changing startup.
+pub(super) fn check_launcher_receipt(
+    root: &Path,
+    pair: &Pair,
+    inventory: &FileIdentity,
+) -> Result<()> {
+    let (_, actor) = installed_bootstrap(root)?.ok_or("missing launcher identity")?;
+    let mut expected = verification_identity(&runtime_path(root, pair)?, &pair.runtime)?;
+    if expected.inventory != *inventory {
+        return Err("runtime inventory changed during diagnostics".into());
+    }
+    expected.actor = actor;
+    verify_receipt(root, &pair.runtime, &expected)
+}
 fn installed_bootstrap(root: &Path) -> Result<Option<(PathBuf, FileIdentity)>> {
     let record = root.join("bootstrap.json");
     if !record.exists() && !record.is_symlink() {
@@ -688,6 +717,30 @@ mod tests {
         let receipt = verification_path(&root, &runtime, &proof.actor);
         mkdir(receipt.parent().unwrap()).unwrap();
         write_json(&receipt, &proof).unwrap();
+        command(&root, &pair, &settings).unwrap();
+        let inventory = &proof.inventory;
+        // Diagnostics check the installed actor, not the signed Manager that
+        // invoked them. A missing proof must remain missing until a repair.
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
+        let bytes = b"permanent launcher";
+        mkdir(&root.join("bin")).unwrap();
+        for entry in BOOTSTRAP_BINARIES {
+            write(&root.join(entry), bytes).unwrap();
+        }
+        write_json(&root.join("bootstrap.json"), &bootstrap_identity(bytes)).unwrap();
+        let mut installed = verification_identity(&path, &runtime).unwrap();
+        installed.actor = FileIdentity::of(bytes);
+        let permanent_receipt = verification_path(&root, &runtime, &installed.actor);
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
+        assert!(!permanent_receipt.exists());
+        write_json(&permanent_receipt, &installed).unwrap();
+        check_launcher_receipt(&root, &pair, inventory).unwrap();
+        assert!(
+            check_launcher_receipt(&root, &pair, &FileIdentity::of(b"other snapshot")).is_err()
+        );
+        installed.inventory.sha256 = "0".repeat(64);
+        write_json(&permanent_receipt, &installed).unwrap();
+        assert!(check_launcher_receipt(&root, &pair, inventory).is_err());
         command(&root, &pair, &settings).unwrap();
         proof.actor.sha256 = "0".repeat(64);
         write_json(&receipt, &proof).unwrap();

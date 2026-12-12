@@ -9,7 +9,7 @@ use inkscape_mcp_rust::update::{
 };
 use serde_json::{Value, json};
 use std::{env, path::PathBuf};
-const HELP: &str = "inkscape-mcp — permanent MCP launcher and updater\n\nNo arguments: start MCP (offline; JSON-RPC only on stdout).\n  update --check            Show installed and available versions (read-only)\n  update --instructions     Update server text and merge managed skills\n  update --runtime          Update the complete compatible runtime\n  update                    Update a compatible runtime/instruction pair\n  rollback                  Restore the preceding pair and owned skill state\n  disconnect --client NAME  Remove an owned Codex/Claude binding (runtime-independent)\n  uninstall                 Disconnect owned clients and archive the installation/skills\n  --version                 Show selected runtime/text/launcher identity\n  install-inspect           Read installation and client discovery\n  install-prepare           Prepare a bounded installation request from stdin JSON\n  install-activate --preparation ID  Activate the reviewed prepared installation\n  install-recover           Recover interrupted installation changes\n  manager-online-check      Read eligible Manager metadata independently\n  manager-online-prepare    Download/verify a Manager for explicit Review\n  manager-online-activate   Internal reviewed restart handoff (retained helper only)\n  manager-prepare           Stage the bundled per-user Manager application\n  manager-activate --preparation ID --parent-pid PID  Replace after Manager exits\n  migrate --source DIR      Migrate a configured source/ready installation once\n\nOptions: --install-dir DIR (isolated installation), --channel stable|prerelease,\n         --release TAG (explicit immutable release), --json (structured result).\nDefault channel: stable. Prereleases require --channel prerelease.\nReconnect clients after activation; running MCP/Inkscape sessions retain their helpers.\nExit codes: 0 success/no update, 1 failed operation, 2 invalid arguments. Never prompts.\nAdd INSTALL_DIR/bin to PATH, or use its absolute inkscape-mcp path.";
+const HELP: &str = "inkscape-mcp — permanent MCP launcher and updater\n\nNo arguments: start MCP (offline; JSON-RPC only on stdout).\n  update --check            Show installed and available versions (read-only)\n  update --instructions     Update server text and merge managed skills\n  update --runtime          Update the complete compatible runtime\n  update                    Update a compatible runtime/instruction pair\n  rollback                  Restore the preceding pair and owned skill state\n  disconnect --client NAME  Remove an owned Codex/Claude binding (runtime-independent)\n  uninstall                 Disconnect owned clients and archive the installation/skills\n  --version                 Show selected runtime/text/launcher identity\n  connection-check --install-dir DIR --json  Check a connection without changing it\n  install-inspect           Read installation and client discovery\n  install-prepare           Prepare a bounded installation request from stdin JSON\n  install-activate --preparation ID  Activate the reviewed prepared installation\n  install-recover           Recover interrupted installation changes\n  manager-online-check      Read eligible Manager metadata independently\n  manager-online-prepare    Download/verify a Manager for explicit Review\n  manager-online-activate   Internal reviewed restart handoff (retained helper only)\n  manager-prepare           Stage the bundled per-user Manager application\n  manager-activate --preparation ID --parent-pid PID  Replace after Manager exits\n  migrate --source DIR      Migrate a configured source/ready installation once\n\nOptions: --install-dir DIR (isolated installation), --channel stable|prerelease,\n         --release TAG (explicit immutable release), --json (structured result).\nDefault channel: stable. Prereleases require --channel prerelease.\nReconnect clients after activation; running MCP/Inkscape sessions retain their helpers.\nExit codes: 0 success/no update, 1 failed operation, 2 invalid arguments. Never prompts.\nAdd INSTALL_DIR/bin to PATH, or use its absolute inkscape-mcp path.";
 struct Options {
     client: Option<String>,
     action: String,
@@ -34,7 +34,10 @@ fn parse() -> Result<Options> {
         input.next();
     }
     let executable = env::current_exe().map_err(|e| e.to_string())?;
-    let default = if action != "migrate"
+    let default = if action == "connection-check" {
+        // Never fall back to a different installation for diagnostics.
+        PathBuf::new()
+    } else if action != "migrate"
         && executable
             .file_name()
             .is_some_and(|n| n == "inkscape-mcp" || n == "inkscape-mcp-launcher")
@@ -63,6 +66,11 @@ fn parse() -> Result<Options> {
     let mut seen = std::collections::BTreeSet::new();
     let mut component = false;
     while let Some(key) = input.next() {
+        if options.action == "connection-check"
+            && !matches!(key.as_str(), "--install-dir" | "--json")
+        {
+            return Err("usage: connection-check --install-dir DIR --json".into());
+        }
         if !seen.insert(key.clone()) {
             return Err(format!("duplicate option: {key}"));
         }
@@ -101,6 +109,9 @@ fn parse() -> Result<Options> {
             _ => return Err(format!("unknown option: {key}; see --help")),
         }
     }
+    if options.action == "connection-check" && (!options.json || !seen.contains("--install-dir")) {
+        return Err("usage: connection-check --install-dir DIR --json".into());
+    }
     if !matches!(
         options.action.as_str(),
         "" | "--help"
@@ -110,6 +121,7 @@ fn parse() -> Result<Options> {
             | "migrate"
             | "disconnect"
             | "uninstall"
+            | "connection-check"
             | "install-inspect"
             | "install-prepare"
             | "install-activate"
@@ -180,6 +192,10 @@ fn run(options: &Options) -> Result<Value> {
     let root = &options.root;
     use inkscape_mcp_rust::update::installer;
     match options.action.as_str() {
+        "connection-check" => {
+            return serde_json::to_value(inkscape_mcp_rust::update::diagnostics::check(root))
+                .map_err(|_| "cannot encode diagnostics".into());
+        }
         "bootstrap-info" => {
             let path = std::env::current_exe().map_err(|e| e.to_string())?;
             return Ok(

@@ -199,7 +199,7 @@ fn ancestor(path: &Path) -> Result<()> {
 // Inkscape is a user-selected external prerequisite, not managed writable state.
 // macOS /Applications is normally root:admin and group-writable. Keep that precise
 // system exception separate from the stricter package/state/workspace guards.
-fn external_engine(path: &Path) -> Result<()> {
+pub(super) fn external_engine(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
         return Err("Inkscape path must be absolute".into());
@@ -259,7 +259,7 @@ fn client_available(name: &str) -> bool {
     })
 }
 /// Safe metadata only: client environment and saved monitoring values never leave Rust.
-fn saved_engine(settings: &Settings) -> Option<PathBuf> {
+pub(super) fn saved_engine(settings: &Settings) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(std::ffi::OsStr::new(settings.environment.get("PATH")?))
         .map(|directory| directory.join("inkscape"))

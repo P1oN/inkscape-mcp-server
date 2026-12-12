@@ -1,5 +1,6 @@
 //! Versioned update contracts shared by the runtime, launcher and asset builder.
 pub mod archive;
+pub mod diagnostics;
 pub mod download;
 pub mod install;
 pub mod installer;
