@@ -44,8 +44,78 @@ fn parent() -> Result<PathBuf> {
 fn present(path: &Path) -> bool {
     path.exists() || path.is_symlink()
 }
+fn other_location(source: &Path, user: &Path, system: &Path) -> Option<PathBuf> {
+    if source == user.join(APP) {
+        Some(system.join(APP))
+    } else if source == system.join(APP) {
+        Some(user.join(APP))
+    } else {
+        None
+    }
+}
 fn installed_location(source: &Path, per_user_parent: &Path) -> bool {
-    source == per_user_parent.join(APP) || source == Path::new("/Applications").join(APP)
+    other_location(source, per_user_parent, Path::new("/Applications")).is_some()
+}
+// A second directory is a display hint, never a verified app or an update target.
+fn installed_status(source: &Path, user: &Path, system: &Path) -> Value {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let identity = |path: &Path| {
+        super::instructions::guarded_read(path).ok()?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let meta = options.open(path).ok()?.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    let mut status = json!({"manager_ready":true,"manager_application":source});
+    if let Some(other) = other_location(source, user, system)
+        && let Some(path) = other.to_str()
+        && let (Some(running), Some(neighbor)) = (identity(source), identity(&other))
+        && running != neighbor
+    {
+        status["other_manager_application"] = json!(path);
+    }
+    status
+}
+// Opening Manager from a DMG runs the per-user installer. Finder's shortcut
+// points to the system folder. Never install beside a copy there.
+fn check_relocation(
+    target: &Path,
+    system_parent: &Path,
+    trusted: impl FnOnce(&Path) -> bool,
+) -> Result<()> {
+    let system = system_parent.join(APP);
+    match fs::symlink_metadata(&system) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() && present(target) => {
+            return Err("Inkscape MCP Manager.app exists in both /Applications and ~/Applications. Check both locations in Finder before updating.".into());
+        }
+        Ok(meta) if meta.is_dir() && trusted(&system) => {
+            return Err(format!(
+                "Manager is already at {}. Quit Manager, drag the new app into /Applications in Finder and choose Replace. If you lack permission, ask your administrator.",
+                system.display()
+            ));
+        }
+        _ => {}
+    }
+    Err(format!(
+        "Could not verify {}. Check that location in Finder. No new copy was installed.",
+        system.display()
+    ))
+}
+fn check_system_copy(source: &Path, target: &Path) -> Result<()> {
+    check_relocation(target, Path::new("/Applications"), |system| {
+        verify(system).is_ok()
+            && [source, system].into_iter().all(|app| {
+                matches!(
+                    crate::client_management::signature_team(app),
+                    Ok(Some(team)) if team == release::PUBLISHER
+                )
+            })
+    })
 }
 pub(super) fn destination_parent(path: &Path) -> Result<()> {
     if path != Path::new("/Applications") {
@@ -616,14 +686,16 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
                 return Err("Manager update ended without its matching startup acknowledgment, possibly because offline recovery restored the previous app. Review the retained Manager outcome/backups before retrying.".into());
             }
         }
-        let _lock = Lock::acquire(root)?;
-        let _app_lock = Lock::manager(plan.target.parent().unwrap())?;
+        let lock = Lock::acquire(root)?;
+        let app_lock = Lock::manager(plan.target.parent().unwrap())?;
         if acknowledged(root, review) {
             return Ok(json!({"manager_ready":true,"manager_application":plan.target}));
         }
         // Never roll back underneath a Manager that did start but could not ack.
         idle(&plan.target).map_err(|_| "The new Manager started but did not acknowledge activation. Close it and choose recovery; manager-journal.json and the previous app/bootstrap were retained.".to_string())?;
         recover_plan(root, &plan)?;
+        drop(app_lock);
+        drop(lock);
         let _ = reopen(root, &plan);
         Err("Manager restart failed; the previous Manager/bootstrap were restored. Retry the prepared update.".into())
     }
@@ -710,6 +782,15 @@ unsafe extern "C" {
     fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
 }
 #[cfg(target_os = "macos")]
+fn process_path(path: &Path) -> PathBuf {
+    // Launch Services can report /var for a translocated process, while
+    // current_app() resolves our own executable under /private/var.
+    match path.strip_prefix("/var") {
+        Ok(rest) => Path::new("/private/var").join(rest),
+        Err(_) => path.to_owned(),
+    }
+}
+#[cfg(target_os = "macos")]
 fn executable(pid: i32) -> Option<PathBuf> {
     let mut bytes = vec![0u8; 4096];
     let length = unsafe { proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
@@ -717,7 +798,9 @@ fn executable(pid: i32) -> Option<PathBuf> {
         return None;
     }
     let end = bytes.iter().position(|b| *b == 0)?;
-    Some(PathBuf::from(std::str::from_utf8(&bytes[..end]).ok()?))
+    Some(process_path(Path::new(
+        std::str::from_utf8(&bytes[..end]).ok()?,
+    )))
 }
 fn idle(target: &Path) -> Result<()> {
     idle_except(target, None)
@@ -952,6 +1035,11 @@ fn recover_plan_with(
     fs::remove_file(root.join("manager-journal.json")).map_err(|e| e.to_string())?;
     sync_dir(root)
 }
+fn startup_lock(root: &Path) -> Result<Lock> {
+    // Launch Services may start the new Manager before the relocating helper
+    // finishes committing. Use the same bounded grace period as MCP startup.
+    Lock::acquire_wait(root, std::time::Duration::from_secs(2))
+}
 pub fn prepare(root: &Path) -> Result<Value> {
     if !cfg!(target_os = "macos") {
         return Err("Manager relocation requires macOS".into());
@@ -961,11 +1049,19 @@ pub fn prepare(root: &Path) -> Result<Value> {
     let parent = parent()?;
     mkdir(&parent)?;
     mkdir(root)?;
-    let _lock = Lock::acquire(root)?;
+    let _lock = startup_lock(root)?;
+    let status = || installed_status(&source, &parent, Path::new("/Applications"));
     if let Some(healthy) = finish_online(root, &source)? {
-        return Ok(
-            json!({"manager_ready":true,"manager_application":source,"manager_update_completed":true,"runtime_warning":if healthy {None} else {Some("Manager updated. The existing MCP installation needs verification or repair. Choose Review changes.")}}),
-        );
+        let mut result = status();
+        result["manager_update_completed"] = json!(true);
+        result["runtime_warning"] = json!(if healthy {
+            None
+        } else {
+            Some(
+                "Manager updated. The existing MCP installation needs verification or repair. Choose Review changes.",
+            )
+        });
+        return Ok(result);
     }
     // The journal may target /Applications even when this distribution would
     // relocate to ~/Applications. Recover under the journal's actual app lock.
@@ -973,8 +1069,9 @@ pub fn prepare(root: &Path) -> Result<Value> {
     let _app_lock = Lock::manager(&parent)?;
     let target = parent.join(APP);
     if installed_location(&source, &parent) {
-        return Ok(json!({"manager_ready":true,"manager_application":source}));
+        return Ok(status());
     }
+    check_system_copy(&source, &target)?;
     idle(&target)?;
     let before = if target.exists() || target.is_symlink() {
         verify(&target)?;
@@ -1012,6 +1109,22 @@ pub fn prepare(root: &Path) -> Result<Value> {
         json!({"manager_ready":false,"preparation_id":id,"manager_stage":stage,"manager_application":target,"replaces_existing_manager":plan.before.is_some()}),
     )
 }
+#[cfg(any(test, target_os = "macos"))]
+fn finish_relocation(
+    root: &Path,
+    opened: Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Err(error) = opened {
+        // Recovery checks the destination is idle. A failed or timed-out
+        // launch may still have started Manager, in which case keep the journal.
+        rollback()?;
+        return Err(error);
+    }
+    // After Launch Services accepts the app, never roll it back on a cleanup error.
+    fs::remove_file(root.join("manager-journal.json")).map_err(|e| e.to_string())?;
+    sync_dir(root)
+}
 pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
     #[cfg(target_os = "macos")]
     {
@@ -1035,9 +1148,9 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _lock = Lock::acquire(root)?;
+        let lock = Lock::acquire(root)?;
         recover_online(root)?;
-        let _app_lock = Lock::manager(plan.target.parent().unwrap())?;
+        let app_lock = Lock::manager(plan.target.parent().unwrap())?;
         idle(&plan.target)?;
         if inventory(&plan.stage, 1024 * 1024 * 1024)? != plan.after
             || (if present(&plan.target) {
@@ -1054,8 +1167,10 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
         }
         idle(&plan.target)?;
         idle(&plan.stage)?;
+        // A user may have copied the app in Finder while reviewing this install.
+        check_system_copy(&plan.stage, &plan.target)?;
         write_json(&root.join("manager-journal.json"), &plan)?;
-        let result = (|| {
+        let opened = (|| {
             if plan.before.is_some() {
                 fs::rename(&plan.target, &plan.backup).map_err(|e| e.to_string())?;
                 sync_dir(plan.target.parent().unwrap())?;
@@ -1063,8 +1178,6 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
             fs::rename(&plan.stage, &plan.target).map_err(|e| e.to_string())?;
             sync_dir(plan.target.parent().unwrap())?;
             verify(&plan.target)?;
-            fs::remove_file(root.join("manager-journal.json")).map_err(|e| e.to_string())?;
-            sync_dir(root)?;
             let mut reopen = Command::new("/usr/bin/open");
             reopen.args(["-n", "-a"]).arg(&plan.target);
             // Launch Services does not automatically preserve an isolated/custom
@@ -1083,12 +1196,13 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
             reopen.args(["--args", "-InstallationDirectory"]).arg(root);
             crate::client_management::bounded_output(&mut reopen, 8192)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({"manager_ready":true,"manager_application":plan.target}))
+            Ok(())
         })();
-        if result.is_err() {
-            recover(root)?;
-        }
-        result
+        finish_relocation(root, opened, || recover(root))?;
+        // Startup waits on the installation lock, then takes the app lock.
+        drop(app_lock);
+        drop(lock);
+        Ok(json!({"manager_ready":true,"manager_application":plan.target}))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1149,6 +1263,83 @@ mod tests {
             b"sealed instructions",
         );
     }
+    #[test]
+    fn installed_status_reports_only_a_distinct_directory_in_the_other_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let user = root.join("Home/Applications");
+        let system = root.join("Applications");
+        let a = user.join(APP);
+        let b = system.join(APP);
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        for (source, other) in [(&a, &b), (&b, &a)] {
+            let inspect = || installed_status(source, &user, &system);
+            let ready = inspect();
+            assert_eq!(ready["manager_ready"], true);
+            assert_eq!(ready["manager_application"], json!(source));
+            assert_eq!(ready["other_manager_application"], json!(other));
+            fs::remove_dir(other).unwrap();
+            assert!(inspect().get("other_manager_application").is_none());
+            std::os::unix::fs::symlink(source, other).unwrap();
+            assert!(inspect().get("other_manager_application").is_none());
+            fs::remove_file(other).unwrap();
+            fs::write(other, b"unrelated").unwrap();
+            assert!(inspect().get("other_manager_application").is_none());
+            fs::remove_file(other).unwrap();
+            fs::create_dir(other).unwrap();
+        }
+        assert!(
+            installed_status(&a, &user, &user)
+                .get("other_manager_application")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn manual_relocation_checks_both_applications_folders_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("Applications");
+        let user = temp.path().join("Home/Applications");
+        let target = user.join(APP);
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir(&system).unwrap();
+        check_relocation(&target, &system, |_| unreachable!()).unwrap();
+        // Finder installation after preparation must also block activation.
+        let app = system.join(APP);
+        fs::create_dir(&app).unwrap();
+        let message = check_relocation(&target, &system, |path| path == app).unwrap_err();
+        assert!(message.contains("Replace"));
+        assert!(message.contains(app.to_str().unwrap()));
+        assert!(!target.exists());
+        let message = check_relocation(&target, &system, |_| false).unwrap_err();
+        assert!(!message.contains("Replace"));
+        fs::create_dir(&target).unwrap();
+        let message = check_relocation(&target, &system, |_| unreachable!()).unwrap_err();
+        assert!(message.contains("both"));
+        assert!(target.is_dir() && app.is_dir());
+        fs::remove_dir(&app).unwrap();
+        check_relocation(&target, &system, |_| unreachable!()).unwrap();
+    }
+
+    #[test]
+    fn relocation_does_not_treat_unsafe_or_unreadable_locations_as_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("Applications");
+        let target = temp.path().join("Home/Applications").join(APP);
+        fs::create_dir(&system).unwrap();
+        let app = system.join(APP);
+        std::os::unix::fs::symlink(temp.path().join("missing"), &app).unwrap();
+        let result = check_relocation(&target, &system, |_| unreachable!());
+        assert!(!result.unwrap_err().contains("Replace"));
+        assert!(app.is_symlink());
+        // A non-directory ancestor fails with ENOTDIR, not ENOENT.
+        let file = temp.path().join("file");
+        fs::write(&file, "preserve").unwrap();
+        assert!(check_relocation(&target, &file, |_| unreachable!()).is_err());
+        assert!(!target.exists());
+    }
+
     #[test]
     fn copied_managers_in_both_applications_folders_are_ready_without_relocation() {
         let parent = Path::new("/Users/example/Applications");
@@ -1650,6 +1841,27 @@ mod tests {
         assert!(!acknowledged(&root, &review));
     }
     #[test]
+    fn fast_reopen_waits_for_relocation_commit_before_inspecting_the_journal() {
+        let (_temp, root, plan) = fixture();
+        let parent = plan.target.parent().unwrap();
+        let installation = Lock::acquire(&root).unwrap();
+        let app = Lock::manager(parent).unwrap();
+        assert!(Lock::acquire(&root).is_err());
+        std::thread::scope(|scope| {
+            let path = root.as_path();
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                finish_relocation(path, Ok(()), || unreachable!()).unwrap();
+                drop(app);
+                drop(installation);
+            });
+            let _installation = startup_lock(&root).unwrap();
+            let _app = Lock::manager(parent).unwrap();
+            assert!(!present(&root.join("manager-journal.json")));
+        });
+    }
+
+    #[test]
     fn destination_lock_serializes_managers_using_different_installations() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().canonicalize().unwrap();
@@ -1699,6 +1911,66 @@ mod tests {
             assert!(present(&root.join("manager-journal.json")));
         }
     }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn parent_process_path_matches_canonical_translocation_and_volume_paths() {
+        let suffix = Path::new("folders/test/AppTranslocation/uuid/d")
+            .join(APP)
+            .join(release::EXECUTABLE);
+        assert_eq!(
+            process_path(&Path::new("/var").join(&suffix)),
+            Path::new("/private/var").join(&suffix)
+        );
+        let mounted = Path::new("/Volumes/Inkscape MCP Manager 1")
+            .join(APP)
+            .join(release::EXECUTABLE);
+        assert_eq!(process_path(&mounted), mounted);
+    }
+
+    #[test]
+    fn failed_reopen_restores_an_idle_manager_or_an_empty_destination() {
+        for replacing in [true, false] {
+            let (_temp, root, mut plan) = fixture();
+            let journal = root.join("manager-journal.json");
+            if replacing {
+                fs::rename(&plan.target, &plan.backup).unwrap();
+            } else {
+                fs::remove_file(plan.target.join("payload")).unwrap();
+                fs::remove_dir(&plan.target).unwrap();
+                plan.before = None;
+                write_json(&journal, &plan).unwrap();
+            }
+            fs::rename(&plan.stage, &plan.target).unwrap();
+            let result = finish_relocation(&root, Err("open failed".into()), || {
+                recover_plan(&root, &plan)
+            });
+            assert_eq!(result.unwrap_err(), "open failed");
+            assert!(!present(&journal));
+            assert_eq!(inventory(&plan.stage, 1000).unwrap(), plan.after);
+            assert_eq!(present(&plan.target), replacing);
+            if replacing {
+                assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.before.unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn relocation_preserves_a_busy_target_and_only_commits_on_accepted_launch() {
+        let (_temp, root, plan) = fixture();
+        let journal = root.join("manager-journal.json");
+        fs::rename(&plan.target, &plan.backup).unwrap();
+        fs::rename(&plan.stage, &plan.target).unwrap();
+        let result = finish_relocation(&root, Err("open timed out".into()), || {
+            Err("destination busy".into())
+        });
+        assert_eq!(result.unwrap_err(), "destination busy");
+        assert!(present(&journal));
+        assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.after);
+        assert_eq!(inventory(&plan.backup, 1000).unwrap(), plan.before.unwrap());
+        finish_relocation(&root, Ok(()), || unreachable!()).unwrap();
+        assert!(!present(&journal));
+    }
+
     #[test]
     fn every_manager_move_boundary_restores_old_application_and_retains_new_candidate() {
         for boundary in 0..=2 {

@@ -5,6 +5,7 @@
 - (NSString *)runtimeOrigin {
     id origin=self.installedComponents[@"runtime_distribution"];
     if(![origin isKindOfClass:NSString.class] || ![origin length])return @"Installed";
+    if([origin isEqual:@"local-candidate"])return @"Local build";
     return [origin isEqual:@"bundled"] ? @"Bundled" : [NSString stringWithFormat:@"From %@",origin];
 }
 - (NSView *)componentCell:(NSString *)title detail:(NSString *)detail monospaced:(BOOL)monospaced {
@@ -39,9 +40,28 @@
     NSString *reason=change[@"reason"];
     return [reason isKindOfClass:NSString.class] && ([reason containsString:@"unknown"] || [reason hasPrefix:@"Cannot compare"]);
 }
+- (BOOL)localManager {
+    // The private builder deliberately skips Manager release discovery.
+    id installed=self.managerCheckResult[@"manager_installed"];
+    id available=self.managerCheckResult[@"manager_available"];
+    return [installed isKindOfClass:NSDictionary.class] &&
+        [installed[@"InkscapeMCPDistribution"] isEqual:@"local-candidate"] &&
+        [self.managerCheckResult[@"manager_update_available"] isEqual:@NO] &&
+        (!available || available==NSNull.null);
+}
+- (BOOL)manualComponent:(id)change {
+    return [change isKindOfClass:NSDictionary.class] && [change[@"changes"] isEqual:@NO] &&
+        [change[@"manual_update"] isEqual:@YES];
+}
+- (BOOL)manualConnection {
+    id plan=self.componentCheck[@"plan"];
+    return [plan isKindOfClass:NSDictionary.class] &&
+        ([self manualComponent:plan[@"runtime"]] || [self manualComponent:plan[@"instructions"]]);
+}
 - (BOOL)unknownManagerVersion {
     NSDictionary *installed=self.managerCheckResult[@"manager_installed"];
-    if(![installed isKindOfClass:NSDictionary.class] || ![self.managerCheckResult[@"manager_update_available"] isEqual:@NO])return NO;
+    if(![self.managerCheckResult[@"manager_update_available"] isEqual:@NO] || self.localManager)return NO;
+    if(![installed isKindOfClass:NSDictionary.class])return YES;
     NSString *tag=installed[@"InkscapeMCPDistribution"];
     return ![tag isKindOfClass:NSString.class] || ![self releaseNotesURL:[tag hasPrefix:@"v"] ? tag : [@"v" stringByAppendingString:tag]];
 }
@@ -60,6 +80,7 @@
     NSDictionary *change=[plan isKindOfClass:NSDictionary.class] ? plan[name] : nil;
     if(![change isKindOfClass:NSDictionary.class] || ![change[@"changes"] isKindOfClass:NSNumber.class] || [self unresolvedComponent:change])
         return [self availableStatus:@"Unknown"];
+    if([self manualComponent:change])return [self availableStatus:@"Manual update"];
     if(![change[@"changes"] boolValue])return [self availableStatus:@"No update"];
     // A release can reuse an earlier Runtime. Its tag identifies the package.
     NSString *title=[self releaseNotesURL:plan[@"release"]] ? [@"In " stringByAppendingString:plan[@"release"]] : @"Update available";
@@ -76,6 +97,7 @@
     if(self.managerCheckTask)return [self availableStatus:@"Checking…"];
     if(self.managerCheckError)return [self availableStatus:@"Check failed"];
     if(!self.managerCheckResult)return [self availableStatus:@"Not checked"];
+    if(self.localManager)return [self availableStatus:launcher ? @"With Manager" : @"Manual update"];
     if([self unknownManagerVersion])return [self availableStatus:@"Unknown"];
     if([self.managerCheckResult[@"manager_update_available"] isEqual:@NO])return [self availableStatus:@"No update"];
     NSDictionary *offer=[self availableManager];
@@ -97,7 +119,7 @@
     BOOL damaged=[v[@"bootstrap_damaged"] isEqual:@YES];
     NSString *launcher=damaged ? @"Needs repair" : [NSString stringWithFormat:@"Compatibility %@",[self displayValue:v[@"launcher_version"]]];
     NSArray *rows=@[
-        @[@"Manager",@"Desktop application",[self managerVersion],[NSString stringWithFormat:@"Build %@",[self shortIdentity:build]],[self availableApplication:NO]],
+        @[@"Manager",@"Desktop application",self.localManager ? @"Local build" : [self managerVersion],[NSString stringWithFormat:@"Build %@",[self shortIdentity:build]],[self availableApplication:NO]],
         @[@"Runtime",@"MCP server",v ? [self runtimeOrigin] : empty,v ? [NSString stringWithFormat:@"Build %@",[self shortIdentity:v[@"runtime_build"]]] : @"",[self availableComponent:@"runtime"]],
         @[@"Agent instructions & skill",@"Agent guidance",v ? text : empty,v ? [NSString stringWithFormat:@"Content %@",[self shortIdentity:v[@"instructions_content"]]] : @"",[self availableComponent:@"instructions"]],
         @[@"Launcher",@"Permanent entry point",v ? launcher : empty,v && !damaged ? [NSString stringWithFormat:@"Build %@",[self shortIdentity:v[@"launcher_build"]]] : @"",[self availableApplication:YES]]
@@ -118,13 +140,19 @@
     NSString *path=[NSBundle mainBundle].bundlePath;
     NSTextField *channel=managerLabel([NSString stringWithFormat:@"%@",self.channel.titleOfSelectedItem],12,NSColor.secondaryLabelColor);
     channel.maximumNumberOfLines=1;channel.lineBreakMode=NSLineBreakByTruncatingMiddle;
-    NSTextField *location=[self pathLabel:[NSString stringWithFormat:@"App: …/%@",path.lastPathComponent]];
+    NSTextField *location=[self pathLabel:[NSString stringWithFormat:@"App: %@",path.stringByAbbreviatingWithTildeInPath]];
     location.identifier=@"compact-manager-path";location.maximumNumberOfLines=1;location.toolTip=path;location.accessibilityLabel=[NSString stringWithFormat:@"Running Manager: %@",path];
     NSStackView *text=managerStack(@[channel,location],NSUserInterfaceLayoutOrientationVertical,6);managerFill(channel,text);managerFill(location,text);
     [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [text.widthAnchor constraintGreaterThanOrEqualToConstant:220].active=YES;
     NSButton *details=[self pageButton:@"Build IDs & paths" action:@selector(showTechnicalDetails:)];
-    return managerCard(managerStack(@[text,details],NSUserInterfaceLayoutOrientationHorizontal,16));
+    NSStackView *row=managerStack(@[text,details],NSUserInterfaceLayoutOrientationHorizontal,16);
+    if(!self.otherManagerApplication.length)return managerCard(row);
+    NSString *other=self.otherManagerApplication.stringByAbbreviatingWithTildeInPath;
+    NSTextField *notice=managerLabel([NSString stringWithFormat:@"Another copy is in %@. Only the running copy will be updated.",other],12,NSColor.labelColor);
+    notice.identifier=@"other-manager";notice.selectable=YES;
+    NSStackView *body=managerStack(@[row,notice],NSUserInterfaceLayoutOrientationVertical,10);
+    managerFill(row,body);managerFill(notice,body);return managerCard(body);
 }
 - (NSView *)savedVersionHistory {
     NSStackView *history=managerStack(@[],NSUserInterfaceLayoutOrientationVertical,12);
@@ -167,6 +195,7 @@
     if(!componentIssue && [plan isKindOfClass:NSDictionary.class] && ([self unresolvedComponent:plan[@"runtime"]] || [self unresolvedComponent:plan[@"instructions"]]))
         componentIssue=@"The installed version could not be compared with this release.";
     if(managerIssue)[self addUpdateView:[self updateParagraph:[@"Manager — " stringByAppendingString:managerIssue]] to:body];
+    else if(self.localManager)[self addUpdateView:[self updateParagraph:@"To update this local build of Manager, replace the app in the same folder."] to:body];
     if(componentIssue)[self addUpdateView:[self updateParagraph:[@"Connection — " stringByAppendingString:componentIssue]] to:body];
     id components=!self.checkTask && !self.componentCheckError && [self.componentCheck[@"update_available"] isEqual:@YES]
         && [plan isKindOfClass:NSDictionary.class] ? plan[@"release"] : nil;

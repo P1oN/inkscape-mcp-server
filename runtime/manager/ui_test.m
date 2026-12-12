@@ -86,7 +86,7 @@ int main(void) {@autoreleasepool {
     NSUInteger generation=manager.generation;NSInteger channel=manager.channel.indexOfSelectedItem;NSString *installation=manager.installation;
     [manager applyCheck:available error:nil generation:generation installation:installation channel:channel];require(manager.updateAvailable && [manager.available.stringValue containsString:@"v99.0.0"],@"new update not offered");
     [manager applyCheck:@{@"update_available":@NO} error:nil generation:generation installation:installation channel:channel];require(!manager.updateAvailable,@"no-update response retained old offer");
-    [manager applyCheck:@{@"update_available":@NO,@"plan":@{@"runtime":@{@"reason":@"Installed version unknown"},@"instructions":@{@"reason":@"Already installed"}}} error:nil generation:generation installation:installation channel:channel];
+    [manager applyCheck:@{@"update_available":@NO,@"plan":@{@"runtime":@{@"changes":@NO,@"reason":@"Installed version unknown"},@"instructions":@{@"changes":@NO,@"reason":@"Already installed"}}} error:nil generation:generation installation:installation channel:channel];
     require([manager.available.stringValue containsString:@"Installed version unknown"],@"no update hides the reason for preserving an unknown release");
     for(NSString *error in @[@"Offline",@"GitHub failed",@"The request timed out."]){[manager applyCheck:nil error:error generation:generation installation:installation channel:channel];require(!manager.updateAvailable && [manager.available.stringValue containsString:@"Local setup remains available"],@"network error blocks local setup");}
     [manager changeOptions:manager.codex];NSString *screen=manager.available.stringValue;
@@ -134,7 +134,8 @@ int main(void) {@autoreleasepool {
     require([manager.pageManagerAction.title isEqual:@"Try again"],[NSString stringWithFormat:@"settings lacks read-only check action (%@ %@)",manager.pageManagerAction.title,[(NSTextField *)identifiedView(manager.managerPanel,@"update-status") stringValue]]);
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require([manager.pageManagerAction.title isEqual:@"Review updates…"] && manager.pageManagerAction.enabled,@"accepted discovery leaves stale visible action");
-    [manager applyManagerCheck:@{@"manager_update_available":@NO} error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+    NSDictionary *currentManager=@{@"manager_update_available":@NO,@"manager_installed":@{@"InkscapeMCPDistribution":@"v0.1.12"}};
+    [manager applyManagerCheck:currentManager error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require([manager.pageManagerAction.title isEqual:@"Check now"],@"no-update response leaves misleading Review action");
     // Cancel restores a usable offer immediately, but never retains activation consent.
     NSDictionary *review=@{@"review_id":@"reviewed-hash",@"manager_application":@"/owned/Applications/Manager.app",@"baseline_healthy":@YES,@"installed_manager":@{@"InkscapeMCPDistribution":@"v1.0.0",@"InkscapeMCPBuildID":@"manager-old",@"InkscapeMCPRevision":@"old-revision"},@"target_manager":@{@"tag":@"v2.0.0",@"manager_build":@"manager-new",@"manager_revision":@"new-revision",@"publisher":@"publisher",@"bootstrap":@{@"build_id":@"bootstrap-new",@"source_revision":@"new-source",@"executable":@{@"sha256":@"full-target-hash"}},@"launcher_version":@2,@"text_interface":@1,@"helper_protocol":@5,@"component_format":@1},@"bootstrap_changes":@[@{@"destination":@"/owned/custom profile/bin/inkscape-mcp",@"from":@{@"sha256":@"full-before-hash"},@"to":@{@"sha256":@"full-after-hash"}}]};
@@ -199,6 +200,59 @@ int main(void) {@autoreleasepool {
     [reopen applyInspection:@{@"state":@"installed",@"installed":installed,@"workspace":@"/owned/drawings",@"inkscape":@"/owned/inkscape",@"clients":@[],@"candidates":@[]}];
     require(!reopen.checksOnOpen && !reopen.checksStarted && [reopen.managerPage isEqual:@"settings"],@"disabled checks made a request on launch");
     [reopen settingsPrimary:nil];require(reopen.checksStarted==1,@"manual check is unavailable when automatic checks are off");
+    NSDictionary *same=@{@"reason":@"Already installed",@"changes":@NO};
+    NSDictionary *noUpdate=@{@"update_available":@NO,@"plan":@{@"release":@"v0.1.12",@"runtime":same,@"instructions":same}};
+    NSDictionary *candidate=@{@"manager_update_available":@NO,@"manager_available":NSNull.null,
+                              @"manager_installed":@{@"InkscapeMCPDistribution":@"local-candidate"}};
+    void (^connectionReply)(NSDictionary *,NSString *)=^(NSDictionary *answer,NSString *failure){
+        [reopen applyCheck:answer error:failure generation:reopen.generation installation:reopen.installation channel:reopen.channel.indexOfSelectedItem];
+    };
+    void (^managerReply)(NSDictionary *)=^(NSDictionary *answer){
+        [reopen applyManagerCheck:answer error:nil generation:reopen.generation installation:reopen.installation channel:reopen.channel.indexOfSelectedItem];
+    };
+    NSString *(^heading)(void)=^{return [(NSTextField *)identifiedView(reopen.managerPanel,@"update-status") stringValue];};
+    connectionReply(noUpdate,nil);managerReply(candidate);
+    require([heading() isEqual:@"Your connection is up to date"] && !reopen.managerOffer && !reopen.managerUpdateButton.enabled,@"a local Manager is misreported as a failed check");
+    require([reopen.managerAvailable.stringValue containsString:@"manually"],@"setup claims that the local Manager matched a release");
+    for(NSAppearanceName appearance in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]){
+        reopen.window.appearance=[NSAppearance appearanceNamed:appearance];
+        NSView *content=reopen.window.contentView;[content layoutSubtreeIfNeeded];
+        require(NSEqualSizes(content.bounds.size,NSMakeSize(680,600)),@"initial content size must match the approved update boards before resizing");
+        captureView(content,[appearance isEqual:NSAppearanceNameAqua] ? @"launch-light.png" : @"launch-dark.png");
+    }
+    [reopen versions:nil];
+    [reopen.window.contentView layoutSubtreeIfNeeded];
+    captureView(reopen.window.contentView,@"launch-versions.png");
+    require([[(NSTextField *)[reopen availableApplication:NO] stringValue] isEqual:@"Manual update"] &&
+            [[(NSTextField *)[reopen availableApplication:YES] stringValue] isEqual:@"With Manager"],@"local Manager or launcher comparison is misleading");
+    [reopen backToSettings:nil];
+    for(id missing in @[NSNull.null,@{},@{@"runtime":same},@{@"runtime":same,@"instructions":NSNull.null},
+                        @{@"runtime":@{},@"instructions":same},@{@"runtime":@{@"changes":@YES},@"instructions":same}]){
+        connectionReply(@{@"update_available":@NO,@"plan":missing},nil);
+        require([reopen.pageManagerAction.title isEqual:@"Try again"],@"an incomplete or contradictory component check appears successful");
+    }
+    connectionReply(@{@"update_available":@NO},nil);
+    require([reopen.pageManagerAction.title isEqual:@"Try again"],@"a missing update plan appears successful");
+    connectionReply(nil,@"offline");
+    require([reopen.pageManagerAction.title isEqual:@"Try again"],@"a local Manager hides a failed online check");
+    connectionReply(available,nil);
+    require([heading() isEqual:@"Update available"] && !reopen.managerOffer && reopen.updateAvailable,@"a local Manager hides connection updates");
+    connectionReply(@{@"update_available":@NO,@"plan":@{@"runtime":@{@"changes":@NO,@"manual_update":@YES},@"instructions":same}},nil);
+    require([heading() isEqual:@"No updates available"] && [[(NSTextField *)[reopen availableComponent:@"runtime"] stringValue] isEqual:@"Manual update"],@"a manually managed Runtime is reported as current");
+    connectionReply(noUpdate,nil);
+    managerReply(@{@"manager_update_available":@NO,@"manager_installed":@{@"InkscapeMCPDistribution":@"invalid"}});
+    require([reopen.pageManagerAction.title isEqual:@"Try again"],@"an invalid release tag was silently treated as local");
+    managerReply(candidate);
+    require([heading() isEqual:@"Your connection is up to date"],@"repairing a failed Manager check did not clear the warning");
+    reopen.otherManagerApplication=@"/Applications/Inkscape MCP Manager.app";
+    [reopen showSettings:nil];
+    require([heading() isEqual:@"Your connection is up to date"] && [reopen.pageManagerAction.title isEqual:@"Check again"],@"a second app is not an update failure");
+    [reopen versions:nil];
+    NSTextField *other=(NSTextField *)identifiedView(reopen.managerPanel,@"other-manager");
+    require([other.stringValue containsString:reopen.otherManagerApplication],@"Versions hides the other Manager location");
+    reopen.otherManagerApplication=nil;[reopen renderManagerPage];
+    require(!identifiedView(reopen.managerPanel,@"other-manager"),@"outdated Manager location is still displayed");
+    [reopen.window orderOut:nil];
     automatic.state=NSControlStateValueOn;[manager toggleChecksOnOpen:automatic];
     NSMutableArray *checks=[NSMutableArray new];
     for(NSString *name in @[@"installation",@"inkscape",@"workspace",@"launcher",@"runtime",@"signature",@"receipt",@"mcp",@"codex",@"claude"])
@@ -211,12 +265,11 @@ int main(void) {@autoreleasepool {
     require([managerConnectionSummary(nil)[@"status"] isEqual:@"unavailable"],@"unavailable diagnostics appear healthy");
     require([managerConnectionSummary(@{@"status":@"error",@"checks":@[@{@"name":@"installation",@"status":@"error"}]})[@"status"] isEqual:@"error"],@"missing installation is a success");
     require([manager releaseNotesURL:@"v0.1.12"] && ![manager releaseNotesURL:@"../other"] && ![manager releaseNotesURL:@"https://example.com"],@"release notes accept arbitrary destinations");
-    NSDictionary *noUpdate=@{@"update_available":@NO,@"plan":@{@"runtime":@{@"reason":@"Already installed"},@"instructions":@{@"reason":@"Already installed"}}};
     [manager applyCheck:noUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     [manager applyManagerCheck:nil error:@"Offline" generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require([manager.pageManagerAction.title isEqual:@"Try again"],@"a partial failure looks up to date");
     for(NSNumber *offer in @[@NO,@YES]){
-        [manager applyManagerCheck:offer.boolValue ? managerUpdate : @{@"manager_update_available":@NO} error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+        [manager applyManagerCheck:offer.boolValue ? managerUpdate : currentManager error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
         [manager applyCheck:offer.boolValue ? available : noUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
         NSTextField *label=(NSTextField *)identifiedView(manager.managerPanel,@"update-status");
         require([label.stringValue isEqual:offer.boolValue ? @"Updates available" : @"You’re up to date"],@"independent updates did not converge");

@@ -74,9 +74,12 @@
         heading=@"Couldn’t check for updates";detail=@"See Versions and history for details.";action=@"Try again";
     }else if(known){
         symbol=@"checkmark.circle.fill";color=NSColor.systemGreenColor;
-        heading=@"You’re up to date";action=@"Check again";
+        heading=self.manualConnection ? @"No updates available" : self.localManager ? @"Your connection is up to date" : @"You’re up to date";
+        action=@"Check again";
         NSDateFormatter *time=[NSDateFormatter new];time.timeStyle=NSDateFormatterShortStyle;
-        detail=[NSString stringWithFormat:@"Last checked at %@",[time stringFromDate:self.lastUpdateCheck]];
+        detail=self.manualConnection ? @"Local builds are updated manually." :
+            [NSString stringWithFormat:@"Last checked at %@",[time stringFromDate:self.lastUpdateCheck]];
+        if(self.otherManagerApplication.length)detail=@"Two copies of Manager found. See Versions and history.";
     }
     if(self.managerWarning.length)detail=self.managerWarning;
     else if(self.managerOutcome && !checking){

@@ -6,6 +6,13 @@ returns to the status screen. First installation and recovery keep their own
 steps. A successful check shows **Updates available** or **You’re up to date**.
 A failed or incomplete check never counts as confirmation that everything is current.
 
+The update window starts at 680 × 600 points plus the native title bar. A private
+`local-candidate` build has no release number to compare. It skips the Manager
+lookup and still checks the installed connection. **Your connection is up to date**
+refers to that connection only. **Versions and history** identifies the manual
+Manager update and shows the running app's path. A network error while checking
+components still offers **Try again**.
+
 Choose **Review updates…** to see a plan. If both the connection and Manager
 have updates, choose which one to review first. Each change needs confirmation.
 **Check for updates when Manager opens** is on by default. Turn it off for

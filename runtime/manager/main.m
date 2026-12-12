@@ -117,6 +117,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @property BOOL startupChecked;
 @property NSDictionary *componentCheck;
 @property NSDictionary *managerCheckResult;
+@property NSString *otherManagerApplication;
 @property NSString *componentCheckError;
 @property NSString *managerCheckError;
 @property NSArray *updateHistory;
@@ -219,7 +220,8 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
         if([[NSFileManager defaultManager] fileExistsAtPath:[legacyRoot stringByAppendingPathComponent:@"FILES.json"]])[[NSUserDefaults standardUserDefaults] setObject:legacyRoot forKey:@"BundledLegacyPackageDirectory"];
     }
     self.buttons=[NSMutableArray new];self.updateButtons=[NSMutableArray new];
-    self.window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,812) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    // Boards 45–46 specify 680 × 600 points of content. AppKit adds the title bar.
+    self.window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,680,600) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     self.window.title=@"Inkscape MCP Manager";self.window.delegate=self;self.window.contentMinSize=NSMakeSize(620,600);self.window.backgroundColor=NSColor.windowBackgroundColor;
     NSView *content=self.window.contentView;
     NSImageView *icon=[NSImageView imageViewWithImage:NSApp.applicationIconImage];icon.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -405,19 +407,33 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 - (BOOL)acceptsCheck:(NSUInteger)generation installation:(NSString *)installation channel:(NSInteger)channel {
     return generation==self.generation && [installation isEqualToString:self.installation] && channel==self.channel.indexOfSelectedItem && !self.running && !self.preparation && !self.managerReview && !self.recoveryRequired;
 }
+- (BOOL)completeComponentCheck:(NSDictionary *)result {
+    id plan=result[@"plan"];
+    if(![plan isKindOfClass:NSDictionary.class])return NO;
+    BOOL changed=NO;
+    for(NSString *component in @[@"runtime",@"instructions"]){
+        id row=plan[component];
+        if(![row isKindOfClass:NSDictionary.class] || ![row[@"changes"] isKindOfClass:NSNumber.class])return NO;
+        changed=changed || [row[@"changes"] boolValue];
+    }
+    return [result[@"update_available"] isEqual:@(changed)] &&
+        (!changed || [result[@"available"] isKindOfClass:NSDictionary.class]);
+}
 - (void)applyCheck:(NSDictionary *)result error:(NSString *)error generation:(NSUInteger)generation installation:(NSString *)installation channel:(NSInteger)channel {
     if(![self acceptsCheck:generation installation:installation channel:channel])return;
-    if(!error && ![result[@"update_available"] isKindOfClass:NSNumber.class])error=@"Incomplete update check.";
+    if(!error && ![self completeComponentCheck:result])error=@"Incomplete update check.";
     self.componentCheck=error ? nil : result;self.componentCheckError=error;self.lastUpdateCheck=[NSDate date];
     self.updateAvailable=!error && [result[@"update_available"] boolValue];
     if(error)self.available.stringValue=[NSString stringWithFormat:@"Update check unavailable. %@ Local setup remains available.",error];
     else if(self.updateAvailable){
         NSString *action=!self.hasInstallation ? @"Install the bundled version, then review this update." : self.repairRequired ? @"Repair the launcher before updating." : self.configurationChanged ? @"Save your changes before updating." : @"Choose Review update to see the component plan.";
         self.available.stringValue=[NSString stringWithFormat:@"Available from %@. %@",result[@"available"][@"distribution"],action];
-    }else if(result[@"plan"]){
+    }else if(self.manualConnection){
+        self.available.stringValue=@"Local builds are updated manually.";
+    }else {
         NSDictionary *plan=result[@"plan"];
         self.available.stringValue=[NSString stringWithFormat:@"Runtime — %@\nInstructions — %@",plan[@"runtime"][@"reason"],plan[@"instructions"][@"reason"]];
-    }else self.available.stringValue=@"No newer compatible update on this channel.";
+    }
     self.previewChannelButton.hidden=!(error && channel==0 && [error isEqualToString:@"no compatible update release found on the selected channel"]);
     [self refreshControls];[self refreshUpdatePages];
 }
@@ -456,7 +472,11 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
        ([result[@"manager_update_available"] boolValue] && ![result[@"manager_available"] isKindOfClass:NSDictionary.class])))error=@"Incomplete Manager check.";
     self.managerCheckResult=error ? nil : result;self.managerCheckError=error;self.lastUpdateCheck=[NSDate date];
     self.managerOffer=!error && [result[@"manager_update_available"] boolValue] ? result[@"manager_available"] : nil;
-    self.managerAvailable.stringValue=error ? [NSString stringWithFormat:@"Manager check unavailable: %@ Local setup remains available.",error] : self.managerOffer ? [NSString stringWithFormat:@"Manager %@ is available. Review the verified download before restarting.",self.managerOffer[@"tag"]] : @"No newer Manager on this channel.";
+    if(error)self.managerAvailable.stringValue=[NSString stringWithFormat:@"Manager check unavailable: %@ Local setup remains available.",error];
+    else if(self.managerOffer)self.managerAvailable.stringValue=[NSString stringWithFormat:@"Manager %@ is available. Review the verified download before restarting.",self.managerOffer[@"tag"]];
+    else if(self.localManager)self.managerAvailable.stringValue=@"This build of Manager is updated manually.";
+    else if(self.unknownManagerVersion)self.managerAvailable.stringValue=@"Manager could not compare this version with a release.";
+    else self.managerAvailable.stringValue=@"No newer Manager on this channel.";
     [self refreshControls];
     [self refreshUpdatePages];
 }
@@ -574,10 +594,14 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
             [self setPhase:@"failed" message:result[@"error"] ?: @"Operation failed. Review the prerequisites and retry or recover."];return;}
 if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:result];return;}
         if([arguments containsObject:@"manager-prepare"]){
+            self.otherManagerApplication=[result[@"other_manager_application"] isKindOfClass:NSString.class] ? result[@"other_manager_application"] : nil;
             if([result[@"manager_ready"] boolValue]){if([result[@"manager_update_completed"] boolValue])self.managerOutcome=@"updated";self.pendingRuntimeWarning=[result[@"runtime_warning"] isKindOfClass:NSString.class] ? result[@"runtime_warning"] : nil;[self inspect];return;}
-            NSAlert *review=[NSAlert new];review.messageText=[result[@"replaces_existing_manager"] boolValue] ? @"Upgrade the Manager application?" : @"Install the Manager application?";
-            review.informativeText=[NSString stringWithFormat:@"The verified application will be installed at %@ and reopened there. Existing runtime settings and drawings are preserved. A running destination Manager must be closed first.",result[@"manager_application"]];
-            [review addButtonWithTitle:@"Install and reopen"];[review addButtonWithTitle:@"Cancel"];
+            BOOL replacing=[result[@"replaces_existing_manager"] boolValue];
+            NSString *destination=[result[@"manager_application"] stringByAbbreviatingWithTildeInPath];
+            NSAlert *review=[NSAlert new];
+            review.messageText=replacing ? @"Replace Manager in your Applications folder?" : @"Install Manager in your Applications folder?";
+            review.informativeText=[NSString stringWithFormat:@"Manager will reopen from %@. Your connection settings and drawings will stay as they are.",destination];
+            [review addButtonWithTitle:replacing ? @"Replace and reopen" : @"Install and reopen"];[review addButtonWithTitle:@"Cancel"];
             if([review runModal]!=NSAlertFirstButtonReturn){[self setPhase:@"not_installed" message:@"Manager installation cancelled. Reopen the distribution to retry."];return;}
             NSString *helper=[result[@"manager_stage"] stringByAppendingPathComponent:@"Contents/Helpers/inkscape-mcp-launcher"];
             NSTask *relocate=[NSTask new];relocate.executableURL=[NSURL fileURLWithPath:helper];relocate.arguments=@[@"manager-activate",@"--preparation",result[@"preparation_id"],@"--parent-pid",[NSString stringWithFormat:@"%d",getpid()],@"--install-dir",self.installation,@"--json"];
