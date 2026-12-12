@@ -623,8 +623,9 @@ impl Change {
     fn state(&self, root: &Path) -> Result<ChangeState> {
         let actual = optional(&self.destination)?;
         let published = self.published_mode(root);
-        // The hashes can be identical on both sides of a launcher repair.
-        let mode = if self.mode != published && actual.is_some() {
+        // A client may have tightened access since review without changing
+        // any bytes. Neither activation nor recovery may undo that change.
+        let mode = if actual.is_some() {
             Some(file_mode(&self.destination)?)
         } else {
             None
@@ -1893,6 +1894,31 @@ fn activate_with(
 mod tests {
     use super::*;
     use crate::update::instructions::Instructions;
+    #[test]
+    fn changing_profile_permissions_invalidates_both_activation_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, root, _, _) = journal();
+        let path = root.join("settings.json");
+        let mut changes = Vec::new();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        add(
+            &root,
+            &root.join("backups/checkpoint"),
+            &mut changes,
+            path.clone(),
+            b"reviewed",
+            false,
+        )
+        .unwrap();
+        let change = &changes[0];
+        assert_eq!(change.state(&root).unwrap(), ChangeState::Before);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(change.state(&root).unwrap(), ChangeState::Conflict);
+        apply_file(&path, b"reviewed", 0o644).unwrap();
+        assert_eq!(change.state(&root).unwrap(), ChangeState::Published);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(change.state(&root).unwrap(), ChangeState::Conflict);
+    }
     #[test]
     fn review_observations_detect_unchanged_files_extra_skill_edits_and_returned_source() {
         let (_temp, root, mut plan, _) = journal();
