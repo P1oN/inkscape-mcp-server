@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <CoreServices/CoreServices.h>
 
+static const uint32_t recordCount = 5;
+
 static void require(BOOL ok, NSString *message) {
     if (!ok) { fprintf(stderr, "%s\n", message.UTF8String); exit(1); }
 }
@@ -41,19 +43,18 @@ static void writeLayout(NSString *mount) {
     NSDictionary *window=@{@"ShowToolbar":@NO,@"ShowSidebar":@NO,@"ContainerShowSidebar":@NO,@"ShowStatusBar":@NO,@"ShowPathbar":@NO,@"ShowTabView":@NO,@"SidebarWidth":@0,@"WindowBounds":@"{{160, 140}, {720, 512}}"};
     NSDictionary *icons=@{@"viewOptionsVersion":@1,@"backgroundType":@2,@"backgroundImageAlias":backgroundAlias(mount),@"backgroundColorRed":@1.0,@"backgroundColorGreen":@1.0,@"backgroundColorBlue":@1.0,@"iconSize":@160.0,@"textSize":@13.0,@"gridSpacing":@100.0,@"gridOffsetX":@0.0,@"gridOffsetY":@0.0,@"labelOnBottom":@YES,@"showItemInfo":@NO,@"showIconPreview":@YES,@"arrangeBy":@"none"};
     // Records sorted by case-insensitive filename, then the four-byte property code.
-    NSMutableData *leaf=[NSMutableData data]; word(leaf,0); word(leaf,6);
+    NSMutableData *leaf=[NSMutableData data]; word(leaf,0); word(leaf,recordCount);
     record(leaf,@".","bwsp","blob",plist(window));
     record(leaf,@".","icvp","blob",plist(icons));
     record(leaf,@".","vSrn","long",[NSData dataWithBytes:"\0\0\0\1" length:4]);
     record(leaf,@".","vstl","type",[NSData dataWithBytes:"icnv" length:4]);
-    record(leaf,@"Applications","Iloc","blob",location(515,247));
-    record(leaf,@"Inkscape MCP Manager.app","Iloc","blob",location(205,247));
+    record(leaf,@"Inkscape MCP Manager.app","Iloc","blob",location(360,247));
     require(leaf.length<=8192,@"Finder layout exceeds its single-page bound");
     NSMutableData *store=[NSMutableData dataWithLength:16388];
     at(store,0,1); [store replaceBytesInRange:NSMakeRange(4,4) withBytes:"Bud1"];
     at(store,8,2048); at(store,12,2048); at(store,16,2048); at(store,20,0x100c);
     // Block 0: allocator at 2048, block 1: master at 64, block 2: leaf at 8192.
-    at(store,68,2); at(store,72,0); at(store,76,6); at(store,80,1); at(store,84,8192);
+    at(store,68,2); at(store,72,0); at(store,76,recordCount); at(store,80,1); at(store,84,8192);
     NSMutableData *allocator=[NSMutableData data]; word(allocator,3); word(allocator,0);
     word(allocator,2048|11); word(allocator,64|5); word(allocator,8192|13);
     [allocator increaseLengthBy:253*4];
@@ -79,14 +80,25 @@ static NSData *take(NSData *data, NSUInteger *cursor, NSUInteger size) {
     NSData *result=[data subdataWithRange:NSMakeRange(*cursor,size)]; *cursor+=size; return result;
 }
 static void verifyLayout(NSString *mount) {
+    NSFileManager *files=[NSFileManager defaultManager];
+    NSArray *entries=[files contentsOfDirectoryAtPath:mount error:nil];
+    NSString *app=@"Inkscape MCP Manager.app";
+    require([entries containsObject:app] && ![entries containsObject:@".background"],@"Unexpected installer root layout");
+    for (NSString *entry in entries) {
+        // HFS+ adds hidden metadata. The Manager must be the only visible item.
+        require([entry hasPrefix:@"."] || [entry isEqual:app],@"Unexpected second installer item");
+    }
+    NSDictionary *attributes=[files attributesOfItemAtPath:[mount stringByAppendingPathComponent:app] error:nil];
+    require([attributes[NSFileType] isEqual:NSFileTypeDirectory],@"Expected a Manager bundle on the image");
     NSData *data=[NSData dataWithContentsOfFile:[mount stringByAppendingPathComponent:@".DS_Store"]];
     require(data.length==16388,@"Unexpected Finder metadata size");
     NSUInteger cursor=0; require(takeWord(data,&cursor)==1,@"Invalid DS_Store version");
     require(memcmp(take(data,&cursor,4).bytes,"Bud1",4)==0,@"Invalid allocator header");
     require(takeWord(data,&cursor)==2048 && takeWord(data,&cursor)==2048 && takeWord(data,&cursor)==2048,@"Invalid allocator bounds");
-    cursor=8196; require(takeWord(data,&cursor)==0 && takeWord(data,&cursor)==6,@"Invalid B-tree leaf");
+    cursor=76; require(takeWord(data,&cursor)==recordCount,@"Invalid B-tree record count");
+    cursor=8196; require(takeWord(data,&cursor)==0 && takeWord(data,&cursor)==recordCount,@"Invalid B-tree leaf");
     NSMutableDictionary *records=[NSMutableDictionary new];
-    for (unsigned i=0;i<6;i++) {
+    for (unsigned i=0;i<recordCount;i++) {
         uint32_t units=takeWord(data,&cursor);
         NSString *name=[[NSString alloc] initWithData:take(data,&cursor,(NSUInteger)units*2) encoding:NSUTF16BigEndianStringEncoding];
         NSString *code=[[NSString alloc] initWithData:take(data,&cursor,4) encoding:NSASCIIStringEncoding];
@@ -95,11 +107,13 @@ static void verifyLayout(NSString *mount) {
         NSUInteger size=[type isEqualToString:@"blob"] ? takeWord(data,&cursor) : 4;
         records[[NSString stringWithFormat:@"%@/%@",name,code]]=take(data,&cursor,size);
     }
+    NSSet *expectedKeys=[NSSet setWithArray:@[@"./bwsp",@"./icvp",@"./vSrn",@"./vstl",@"Inkscape MCP Manager.app/Iloc"]];
+    require([[NSSet setWithArray:records.allKeys] isEqualToSet:expectedKeys],@"Unexpected Finder layout records");
     NSDictionary *icons=[NSPropertyListSerialization propertyListWithData:records[@"./icvp"] options:0 format:NULL error:nil];
     NSDictionary *window=[NSPropertyListSerialization propertyListWithData:records[@"./bwsp"] options:0 format:NULL error:nil];
     require([icons[@"iconSize"] isEqual:@160] && [icons[@"arrangeBy"] isEqual:@"none"] && [icons[@"backgroundType"] isEqual:@2],@"Invalid icon view options");
     require([window[@"WindowBounds"] isEqual:@"{{160, 140}, {720, 512}}"] && [window[@"ShowToolbar"] isEqual:@NO],@"Invalid window options");
-    require([records[@"Applications/Iloc"] isEqual:location(515,247)] && [records[@"Inkscape MCP Manager.app/Iloc"] isEqual:location(205,247)],@"Invalid icon positions");
+    require([records[@"Inkscape MCP Manager.app/Iloc"] isEqual:location(360,247)],@"Manager icon is not centered");
     NSData *raw=icons[@"backgroundImageAlias"]; require([raw isKindOfClass:NSData.class] && raw.length<8192,@"Invalid background alias");
     AliasHandle alias=(AliasHandle)NewHandle((Size)raw.length); require(alias!=NULL,@"Alias allocation failed"); memcpy(*alias,raw.bytes,raw.length);
     FSRef base=ref(mount), resolved; Boolean changed=false;
@@ -107,12 +121,8 @@ static void verifyLayout(NSString *mount) {
     UInt8 path[4096]; require(FSRefMakePath(&resolved,path,sizeof(path))==noErr,@"Background path cannot be read");
     NSString *actual=[[NSFileManager defaultManager] stringWithFileSystemRepresentation:(const char *)path length:strlen((const char *)path)];
     NSString *expected=[mount stringByAppendingPathComponent:@"Inkscape MCP Manager.app/Contents/Resources/installer-background.tiff"];
-    NSSet *entries=[NSSet setWithArray:[[NSFileManager defaultManager] contentsOfDirectoryAtPath:mount error:nil]];
-    require([entries containsObject:@"Inkscape MCP Manager.app"] && [entries containsObject:@"Applications"] && ![entries containsObject:@".background"],@"Unexpected installer root layout");
     require([[actual stringByResolvingSymlinksInPath] isEqualToString:[expected stringByResolvingSymlinksInPath]],[NSString stringWithFormat:@"Background alias escaped mounted image: %@ != %@",actual,expected]);
-    NSString *link=[[NSFileManager defaultManager] destinationOfSymbolicLinkAtPath:[mount stringByAppendingPathComponent:@"Applications"] error:nil];
-    require([link isEqual:@"/Applications"],@"Invalid Applications shortcut");
-    puts("Finder metadata, icon positions, Applications shortcut and remounted background alias verified");
+    puts("Finder metadata, single Manager icon and background alias verified");
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {

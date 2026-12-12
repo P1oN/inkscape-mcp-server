@@ -16,7 +16,10 @@ before publication. New transactions record instruction origins in their backup.
 with the selected and rollback pairs.
 
 [Software updates](install/manager-self-update.md) follows Manager boards 45–46.
-The opening screen gives the update status. **Versions and history** contains
+The opening window has 680 × 600 points of content. Private candidates report
+connection updates separately from manual Manager replacement. Double-clicking
+the single app in the [DMG](install/macos-manager-distribution.md) checks both
+Applications folders before a per-user install. **Versions and history** contains
 component identities, saved records and release links. The read-only connection
 check uses an isolated verified Runtime copy. A local signed build is available
 through the private candidate command in [CONTRIBUTING](../CONTRIBUTING.md).
