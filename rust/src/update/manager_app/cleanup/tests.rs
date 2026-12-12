@@ -1,0 +1,217 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+#[test]
+fn extraction_is_private_unindexed_and_scoped_to_one_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let archive = base.join("download.tar.gz");
+    let input = base.join("after-0");
+    write(&input, b"preserve bootstrap").unwrap();
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let path = Path::new("inkscape-mcp-launcher").join(APP).join("payload");
+    tar.append_path_with_name(&input, &path).unwrap();
+    write(&archive, &tar.into_inner().unwrap().finish().unwrap()).unwrap();
+    let before = inventory(&base, 5000).unwrap();
+    for success in [true, false] {
+        let scratch = unpack(&archive, &base).unwrap();
+        let dir = scratch.path().to_owned();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with('.') && name.ends_with(".noindex"));
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert!(dir.join(&path).is_file());
+        assert!(!base.join(&path).exists());
+        if success {
+            scratch.close().unwrap();
+        } else {
+            drop(scratch); // e.g. signature verification failed
+        }
+        assert!(absent(&dir));
+        assert_eq!(inventory(&base, 5000).unwrap(), before);
+    }
+    write(&archive, b"broken").unwrap();
+    assert!(unpack(&archive, &base).is_err());
+    assert_eq!(fs::read_dir(base).unwrap().count(), 2);
+}
+
+#[test]
+fn replaced_scratch_or_symlink_is_never_cleaned() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join(".scratch.noindex");
+    let other = root.join("keep");
+    let scratch = Scratch::create(&path, None).unwrap();
+    fs::rename(&path, &other).unwrap();
+    mkdir(&path).unwrap();
+    write(&path.join("user"), b"keep").unwrap();
+    assert!(scratch.close().is_err());
+    assert_eq!(fs::read(path.join("user")).unwrap(), b"keep");
+    symlink(&path, root.join("link")).unwrap();
+    assert!(Scratch::create(&root.join("link"), Some(&Inventory::new())).is_err());
+    assert!(Scratch::create(&path, Some(&Inventory::new())).is_err());
+    assert!(other.is_dir());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn preparation_failures_remove_only_recognized_partial_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let stage = root.join("stage.app");
+    let files = Inventory::from([
+        ("Contents/a".into(), FileIdentity::of(b"a")),
+        ("Contents/b".into(), FileIdentity::of(b"b")),
+    ]);
+    let create = || {
+        let stage_guard = Scratch::create(&stage, Some(&files)).unwrap();
+        mkdir(&stage.join("Contents")).unwrap();
+        write(&stage.join("Contents/a"), b"a").unwrap();
+        stage_guard
+    };
+    drop(create());
+    assert!(absent(&stage));
+    let guard = create();
+    write(&stage.join("Contents/unrecognized"), b"preserve").unwrap();
+    drop(guard);
+    assert_eq!(fs::read(stage.join("Contents/a")).unwrap(), b"a");
+    assert_eq!(
+        fs::read(stage.join("Contents/unrecognized")).unwrap(),
+        b"preserve"
+    );
+}
+
+#[test]
+fn stage_cleanup_rejects_linked_changed_missing_or_extra_entries_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let other = root.join("outside");
+    write(&other, b"b").unwrap();
+    for case in [
+        "symlink",
+        "hardlink",
+        "missing",
+        "changed",
+        "extra-directory",
+        "extra",
+        "swapped",
+    ] {
+        let stage = root.join(case);
+        mkdir(&stage).unwrap();
+        let dir = directory(&stage).unwrap();
+        let a = stage.join("a");
+        let b = stage.join("b");
+        write(&a, b"a").unwrap();
+        write(&b, b"b").unwrap();
+        let expected = inventory(&stage, 5000).unwrap();
+        fs::remove_file(&b).unwrap();
+        match case {
+            "symlink" => symlink(&other, &b).unwrap(),
+            "hardlink" => fs::hard_link(&other, &b).unwrap(),
+            "missing" => (),
+            "changed" => write(&b, b"c").unwrap(),
+            "extra-directory" => {
+                write(&b, b"b").unwrap();
+                mkdir(&stage.join("foreign")).unwrap();
+            }
+            "extra" => {
+                write(&b, b"b").unwrap();
+                write(&stage.join("user"), b"preserve").unwrap();
+            }
+            _ => {
+                fs::rename(&stage, root.join("moved")).unwrap();
+                mkdir(&stage).unwrap();
+                write(&a, b"a").unwrap();
+                write(&b, b"b").unwrap();
+            }
+        }
+        assert!(
+            remove_stage(&stage, &dir, &expected, true).is_err(),
+            "{case}"
+        );
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&other).unwrap(), b"b");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cancelling_a_review_preserves_other_apps_and_refuses_started_or_stale_plans() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let source = super::super::tests::signed_fixture(&home);
+    let applications = home.join("Applications");
+    let root = home.join("installation");
+    let id = uuid::Uuid::new_v4().to_string();
+    let stage = applications.join(format!(".inkscape-mcp-manager-stage-{id}.app"));
+    let target = applications.join(APP);
+    mkdir(&target).unwrap();
+    write(&target.join("installed"), b"preserve").unwrap();
+    mkdir(&root).unwrap();
+    let _lock = Lock::acquire(&root).unwrap();
+    let _app_lock = Lock::manager(&applications).unwrap();
+    let after = inventory(&source, 1024 * 1024).unwrap();
+    let guard = Scratch::create(&stage, Some(&after)).unwrap();
+    copy_verified_app(&source, &stage).unwrap();
+    guard.keep();
+    let plan = Plan {
+        format: 1,
+        id: id.clone(),
+        source: source.clone(),
+        stage: stage.clone(),
+        target: target.clone(),
+        backup: applications.join(format!(".inkscape-mcp-manager-backup-{id}.app")),
+        before: Some(inventory(&target, 1000).unwrap()),
+        after,
+        online: None,
+    };
+    let prepared = root.join("manager-prepared.json");
+    write_json(&prepared, &plan).unwrap();
+    let resume = |src: &Path| resume_local(&root, &plan, src, &target, &plan.before, &plan.after);
+    assert_eq!(resume(&source).unwrap()["preparation_id"], id);
+    assert_eq!(resume(&source).unwrap()["manager_stage"], json!(stage));
+    assert!(resume(&target).is_err());
+    write(&stage.join("unrecognized"), b"preserve").unwrap();
+    assert!(resume(&source).is_err());
+    assert_eq!(fs::read(stage.join("unrecognized")).unwrap(), b"preserve");
+    fs::remove_file(stage.join("unrecognized")).unwrap();
+    let cancel = |id: &str, kind| cancel_from(&root, &plan, &source, id, kind);
+    let offline = PreparationKind::Offline;
+    assert!(cancel("another-preparation", offline).is_err());
+    assert!(cancel(&id, PreparationKind::Online).is_err());
+    assert!(cancel_from(&root, &plan, &target, &id, offline).is_err());
+    for file in [
+        plan.backup.clone(),
+        root.join("manager-journal.json"),
+        root.join("transaction.json"),
+    ] {
+        symlink(home.join("missing"), &file).unwrap();
+        assert!(cancel(&id, offline).is_err());
+        assert!(file.is_symlink());
+        fs::remove_file(&file).unwrap();
+    }
+    let recovery = root.join("manager-recovery.json");
+    write_json(&recovery, &json!({"state":"recovered","preparation_id":id})).unwrap();
+    assert!(cancel(&id, offline).is_err());
+    write_json(
+        &recovery,
+        &json!({"state":"recovered","preparation_id":"old"}),
+    )
+    .unwrap();
+    write(&prepared, b"changed").unwrap();
+    assert!(cancel(&id, offline).is_err());
+    assert_eq!(inventory(&stage, 1024 * 1024).unwrap(), plan.after);
+    write_json(&prepared, &plan).unwrap();
+    assert_eq!(
+        cancel(&id, offline).unwrap(),
+        json!({"manager_cancelled":true,"preparation_id":id,"stage_removed":true})
+    );
+    assert!(absent(&stage) && absent(&prepared));
+    assert!(require_current_plan(&root, &plan).is_err());
+    assert_eq!(inventory(&source, 1024 * 1024).unwrap(), plan.after);
+    assert_eq!(inventory(&target, 1000).unwrap(), plan.before.unwrap());
+    assert!(recovery.is_file());
+    assert!(!installer::manager_recovery_complete(&root));
+}

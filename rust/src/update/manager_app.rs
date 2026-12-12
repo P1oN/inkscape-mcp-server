@@ -1,7 +1,9 @@
 //! Explicit per-user Manager relocation. Never replaces a running destination app.
+mod cleanup;
 use super::{
     installer, instructions::guarded, manager_release as release, manifests::*, storage::*,
 };
+pub use cleanup::{PreparationKind, cancel_preparation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
@@ -58,16 +60,10 @@ fn installed_location(source: &Path, per_user_parent: &Path) -> bool {
 }
 // A second directory is a display hint, never a verified app or an update target.
 fn installed_status(source: &Path, user: &Path, system: &Path) -> Value {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     let identity = |path: &Path| {
         super::instructions::guarded_read(path).ok()?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
-        #[cfg(not(target_os = "macos"))]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-        let meta = options.open(path).ok()?.metadata().ok()?;
+        let meta = cleanup::directory(path).ok()?.metadata().ok()?;
         Some((meta.dev(), meta.ino()))
     };
     let mut status = json!({"manager_ready":true,"manager_application":source});
@@ -180,11 +176,14 @@ fn no_other_transaction(root: &Path) -> Result<()> {
         "transaction.json",
         "manager-journal.json",
     ] {
-        if root.join(name).exists() || root.join(name).is_symlink() {
+        if !absent(&root.join(name)) {
             return Err(format!("Recover {name} before preparing a Manager update."));
         }
     }
     Ok(())
+}
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 fn verify_last(root: &Path) -> Result<()> {
     if present(&root.join("manager-last.json")) {
@@ -369,6 +368,32 @@ fn prepare_online_verified(
     no_other_transaction(root)?;
     verify_last(root)?;
     preserves_selection(root, &manifest)?;
+    if pending_preparation(root)? {
+        // An interrupted confirmation can be reopened by a new Manager
+        // process. Never replace another review's only ownership record.
+        let plan = load(root, "manager-prepared.json")?;
+        if plan.target != source
+            || !plan
+                .online
+                .as_ref()
+                .is_some_and(|online| online.manifest == manifest && online.channel == channel)
+        {
+            return Err(pending_message(&plan));
+        }
+        let online = plan.online.as_ref().ok_or("Missing Manager release.")?;
+        if FileIdentity::of(&super::instructions::read(actor, 128 * 1024 * 1024)?) != online.helper
+        {
+            return Err(pending_message(&plan));
+        }
+        idle(&base(root, &plan))?;
+        idle(&plan.stage)?;
+        let review = review_id(&plan)?;
+        verify_prepared(root, &plan, &review)?;
+        require_current_plan(root, &plan)?;
+        let response = online_review(root, &plan, &review)?;
+        mark_prepared(root, &plan)?;
+        return Ok(response);
+    }
     let observed = observations(root)?;
     // Network, code-signing and stage fsync must not starve offline MCP launches.
     // The app lock still serializes competing preparations of this destination.
@@ -383,24 +408,23 @@ fn prepare_online_verified(
     let bytes = super::download::asset(transport, &manifest.tag, &manifest.asset)?;
     let archive = base.join("download.tar.gz");
     write(&archive, &bytes)?;
-    super::archive::extract(&archive, &base, Path::new("inkscape-mcp-launcher"))
-        .map_err(|e| e.to_string())?;
-    let extracted = base.join("inkscape-mcp-launcher").join(APP);
+    let unpack = cleanup::unpack(&archive, &base)?;
+    let extracted = unpack.path().join("inkscape-mcp-launcher").join(APP);
     release::verify(&extracted, &manifest)?;
     // The standalone legacy bootstrap asset must be the very same signed helper.
-    if installer::optional(&base.join("inkscape-mcp-launcher/bin/inkscape-mcp-launcher"))?
-        != Some(manifest.bootstrap.executable.clone())
+    if installer::optional(
+        &unpack
+            .path()
+            .join("inkscape-mcp-launcher/bin/inkscape-mcp-launcher"),
+    )? != Some(manifest.bootstrap.executable.clone())
     {
         return Err("Manager archive bootstrap differs".into());
     }
     let stage = parent.join(format!(".inkscape-mcp-manager-stage-{id}.app"));
+    let staging = cleanup::Scratch::create(&stage, Some(&manifest.files))?;
     // App publication is adjacent to its destination even when the selected MCP
     // installation is on another volume. Bootstrap backups stay with that root.
     if parent == Path::new("/Applications") {
-        if present(&stage) {
-            return Err("Manager staging destination already exists.".into());
-        }
-        fs::create_dir(&stage).map_err(|e| e.to_string())?;
         crate::client_management::bounded_output(
             Command::new("/usr/bin/ditto")
                 .args(["--rsrc", "--extattr"])
@@ -419,9 +443,13 @@ fn prepare_online_verified(
     if inventory(&extracted, 512 * 1024 * 1024)? != manifest.files {
         return Err("Manager changed during staging.".into());
     }
+    unpack.close()?;
     sync_dir(parent)?;
     let _lock = Lock::acquire(root)?;
     no_other_transaction(root)?;
+    if let Some(other) = pending_plan(root)? {
+        return Err(pending_message(&other));
+    }
     verify_last(root)?;
     preserves_selection(root, &manifest)?;
     if observations(root)? != observed || inventory(source, 512 * 1024 * 1024)? != before {
@@ -477,20 +505,56 @@ fn prepare_online_verified(
     {
         return Err("Installation changed during Manager staging; review again.".into());
     }
+    let response = online_review(root, &plan, &review_id(&plan)?)?;
+    // Publish the prepared plan last, once all fallible checks are complete.
+    mark_prepared(root, &plan)?;
     write_json(&root.join("manager-prepared.json"), &plan)?;
+    staging.keep();
+    Ok(response)
+}
+
+fn mark_prepared(root: &Path, plan: &Plan) -> Result<()> {
+    let recovery = root.join("manager-recovery.json");
+    let reopened = if absent(&recovery) {
+        false
+    } else {
+        cleanup::regular(&recovery)?;
+        json::<Value>(&recovery)? == json!({"state":"recovered","preparation_id":plan.id})
+    };
     write_json(
         &root.join("manager-outcome.json"),
-        &json!({"state":"prepared","preparation_id":plan.id}),
-    )?;
-    // Bind all metadata and identities, not only a preparation UUID.
-    let review = FileIdentity::of(&serde_json::to_vec(&plan).map_err(|e| e.to_string())?).sha256;
-    Ok(
-        json!({"manager_online_prepared":true,"preparation_id":id,"review_id":review,"manager_application":source,"manager_stage":stage,"activation_helper":base.join("activation-helper"),"installed_manager":release::info(source)?,"installed_bootstrap":installed_bootstrap_identity(root),"target_manager":plan.online.as_ref().unwrap().manifest,"bootstrap_changes":plan.online.as_ref().unwrap().bootstrap.iter().map(|c|json!({"destination":c.destination,"from":c.before,"to":c.after})).collect::<Vec<_>>(),"baseline_healthy":baseline_healthy,"restart_required":true}),
+        &prepared_receipt(&plan.id, reopened),
     )
 }
 
+fn prepared_receipt(id: &str, reopened: bool) -> Value {
+    let mut receipt = json!({"state":"prepared","preparation_id":id});
+    if reopened {
+        receipt["reviewed_after_recovery"] = json!(true);
+    }
+    receipt
+}
+
+fn online_review(root: &Path, plan: &Plan, review: &str) -> Result<Value> {
+    let online = plan.online.as_ref().ok_or("Missing Manager release.")?;
+    Ok(json!({
+        "manager_online_prepared": true, "preparation_id": plan.id, "review_id": review,
+        "manager_application": plan.source, "manager_stage": plan.stage,
+        "activation_helper": base(root, plan).join("activation-helper"),
+        "installed_manager": release::info(&plan.source)?,
+        "installed_bootstrap": installed_bootstrap_identity(root),
+        "target_manager": online.manifest,
+        "bootstrap_changes": online.bootstrap.iter().map(|c|json!({"destination":c.destination,"from":c.before,"to":c.after})).collect::<Vec<_>>(),
+        "baseline_healthy": online.baseline_healthy, "restart_required": true
+    }))
+}
+
+fn review_id(plan: &Plan) -> Result<String> {
+    Ok(FileIdentity::of(&serde_json::to_vec(plan).map_err(|e| e.to_string())?).sha256)
+}
+
 fn verify_prepared(root: &Path, plan: &Plan, review: &str) -> Result<()> {
-    if FileIdentity::of(&serde_json::to_vec(plan).map_err(|e| e.to_string())?).sha256 != review {
+    if review_id(plan)? != review {
         return Err("Manager review changed; prepare again.".into());
     }
     let online = plan.online.as_ref().ok_or("not an online update")?;
@@ -518,10 +582,20 @@ fn verify_prepared(root: &Path, plan: &Plan, review: &str) -> Result<()> {
     release::verify(&plan.stage, &online.manifest)
 }
 
+/// An activation helper can start before cancellation takes the lock. Never
+/// publish its cached plan if the active review was replaced in the meantime.
+fn require_current_plan(root: &Path, plan: &Plan) -> Result<()> {
+    if super::instructions::read(&root.join("manager-prepared.json"), 2 * 1024 * 1024)?
+        != serde_json::to_vec_pretty(plan).map_err(|e| e.to_string())?
+    {
+        return Err("Manager preparation changed; review again.".into());
+    }
+    Ok(())
+}
+
 /// The relocating helper may have stopped after publishing the new app. Only
 /// the verified target can acknowledge that move. Never move a running bundle.
 fn acknowledge_relocation(root: &Path, plan: &Plan) -> Result<()> {
-    let absent = |path: &Path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let limit = 1024 * 1024 * 1024;
     let expected = serde_json::to_vec_pretty(plan).map_err(|e| e.to_string())?;
     if plan.online.is_some()
@@ -652,7 +726,40 @@ fn publish_files(
     Ok(())
 }
 
+// A rejected launch has not taken ownership of the review. Its caller gets the
+// error directly and may still cancel. After handoff the UI and pipe can be gone.
 pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Value> {
+    let mut handed_off = false;
+    let result = activate_reviewed(root, review, parent_pid, &mut handed_off);
+    if handed_off {
+        let _ = record_outcome(root, review, &result);
+    }
+    result
+}
+
+fn record_outcome(root: &Path, review: &str, result: &Result<Value>) -> Result<()> {
+    // Restart drops the installation lock. A later review or cancellation
+    // must win over a delayed result from a previous coordinator.
+    guarded(&root.join("update.lock"))?;
+    let _lock = startup_lock(root)?;
+    cleanup::regular(&root.join("manager-prepared.json"))?;
+    let plan: Plan = json(&root.join("manager-prepared.json"))?;
+    if plan.online.is_none() || review_id(&plan)? != review {
+        return Ok(());
+    }
+    let status = match result {
+        Ok(value) => value.clone(),
+        Err(error) => json!({"error":error,"preparation_id":plan.id}),
+    };
+    write_json(&root.join("manager-outcome.json"), &status)
+}
+
+fn activate_reviewed(
+    root: &Path,
+    review: &str,
+    parent_pid: i32,
+    handed_off: &mut bool,
+) -> Result<Value> {
     #[cfg(target_os = "macos")]
     {
         let plan = load(root, "manager-prepared.json")?;
@@ -666,6 +773,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
         let lock = Lock::acquire(root)?;
         let app_lock = Lock::manager(plan.target.parent().unwrap())?;
         no_other_transaction(root)?;
+        require_current_plan(root, &plan)?;
         verify_prepared(root, &plan, review)?;
         idle_except(&plan.target, Some(parent_pid))?;
         // The UI exits only once this retained helper holds both locks and has
@@ -675,6 +783,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
             json!({"manager_activation_ready":true,"review_id":review})
         );
         std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+        *handed_off = true;
         let deadline = Instant::now() + Duration::from_secs(30);
         while let Some(path) = executable(parent_pid) {
             if path != plan.source.join(release::EXECUTABLE) {
@@ -734,6 +843,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
         if acknowledged(root, review) {
             return Ok(json!({"manager_ready":true,"manager_application":plan.target}));
         }
+        require_current_plan(root, &plan)?;
         // Never roll back underneath a Manager that did start but could not ack.
         idle(&plan.target).map_err(|_| "The new Manager started but did not acknowledge activation. Close it and choose recovery; manager-journal.json and the previous app/bootstrap were retained.".to_string())?;
         recover_plan(root, &plan)?;
@@ -744,7 +854,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (root, review, parent_pid);
+        let _ = (root, review, parent_pid, handed_off);
         Err("Manager updates require macOS".into())
     }
 }
@@ -845,12 +955,14 @@ fn executable(pid: i32) -> Option<PathBuf> {
         std::str::from_utf8(&bytes[..end]).ok()?,
     )))
 }
-fn idle(target: &Path) -> Result<()> {
+/// Check executable paths (including nested helpers), excluding this process.
+pub(super) fn idle(target: &Path) -> Result<()> {
     idle_except(target, None)
 }
 fn idle_except(target: &Path, allowed_pid: Option<i32>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        let target = process_path(target);
         let mut pids = vec![0i32; 8192];
         let length = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
         if length <= 0 || length as usize >= pids.len() {
@@ -861,7 +973,7 @@ fn idle_except(target: &Path, allowed_pid: Option<i32>) -> Result<()> {
         if pids.into_iter().take(length as usize).any(|pid| {
             pid != unsafe { libc::getpid() }
                 && Some(pid) != allowed_pid
-                && executable(pid).is_some_and(|p| p.starts_with(target))
+                && executable(pid).is_some_and(|p| p.starts_with(&target))
         }) {
             return Err(
                 "a Manager or helper is using the destination application; close it and retry"
@@ -895,6 +1007,33 @@ fn plan_parent(plan: &Plan) -> Result<PathBuf> {
         return Err("invalid Manager relocation journal".into());
     }
     Ok(parent)
+}
+// Completed moves keep their preparation record. Only an outstanding stage
+// would be orphaned by archiving the installation and its cancellation data.
+pub(super) fn pending_preparation(root: &Path) -> Result<bool> {
+    Ok(pending_plan(root)?.is_some())
+}
+
+fn pending_plan(root: &Path) -> Result<Option<Plan>> {
+    let record = root.join("manager-prepared.json");
+    if absent(&record) {
+        return Ok(None);
+    }
+    cleanup::regular(&record)?;
+    let plan: Plan = json(&record)?;
+    plan_parent(&plan)?;
+    match fs::symlink_metadata(&plan.stage) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Ok(Some(plan)),
+    }
+}
+
+fn pending_message(plan: &Plan) -> String {
+    format!(
+        "A previous Manager review is still pending. Reopen the same Manager to finish or cancel it before starting another installation. Preparation ID {}.",
+        plan.id
+    )
 }
 fn load(root: &Path, name: &str) -> Result<Plan> {
     let plan: Plan = json(&root.join(name))?;
@@ -1125,11 +1264,18 @@ pub fn prepare(root: &Path) -> Result<Value> {
     } else {
         None
     };
+    let after = inventory(&source, 1024 * 1024 * 1024)?;
+    if let Some(plan) = pending_plan(root)? {
+        return resume_local(root, &plan, &source, &target, &before, &after);
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let stage = parent.join(format!(".inkscape-mcp-manager-stage-{id}.app"));
     let backup = parent.join(format!(".inkscape-mcp-manager-backup-{id}.app"));
+    let staging = cleanup::Scratch::create(&stage, Some(&after))?;
     copy_verified_app(&source, &stage)?;
-    let after = inventory(&stage, 1024 * 1024 * 1024)?;
+    if inventory(&stage, 1024 * 1024 * 1024)? != after {
+        return Err("Manager changed during relocation.".into());
+    }
     let plan = Plan {
         format: 1,
         id: id.clone(),
@@ -1142,9 +1288,34 @@ pub fn prepare(root: &Path) -> Result<Value> {
         online: None,
     };
     write_json(&root.join("manager-prepared.json"), &plan)?;
-    Ok(
-        json!({"manager_ready":false,"preparation_id":id,"manager_stage":stage,"manager_application":target,"replaces_existing_manager":plan.before.is_some()}),
-    )
+    staging.keep();
+    Ok(local_review(&plan))
+}
+fn local_review(plan: &Plan) -> Value {
+    json!({"manager_ready":false,"preparation_id":plan.id,"manager_stage":plan.stage,"manager_application":plan.target,"replaces_existing_manager":plan.before.is_some()})
+}
+fn resume_local(
+    root: &Path,
+    plan: &Plan,
+    source: &Path,
+    target: &Path,
+    before: &Option<BTreeMap<String, FileIdentity>>,
+    after: &BTreeMap<String, FileIdentity>,
+) -> Result<Value> {
+    if plan.online.is_some()
+        || plan.target != target
+        || plan.source != source
+        || &plan.before != before
+        || &plan.after != after
+        || !absent(&plan.backup)
+        || inventory(&plan.stage, 1024 * 1024 * 1024)? != *after
+    {
+        return Err(pending_message(plan));
+    }
+    verify(&plan.stage)?;
+    idle(&plan.stage)?;
+    require_current_plan(root, plan)?;
+    Ok(local_review(plan))
 }
 #[cfg(any(test, target_os = "macos"))]
 fn finish_relocation(
@@ -1167,6 +1338,7 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
     {
         let plan = load(root, "manager-prepared.json")?;
         if plan.id != id
+            || plan.online.is_some()
             || current_app()? != plan.stage
             || parent_pid <= 1
             || parent_pid == unsafe { libc::getpid() }
@@ -1188,6 +1360,7 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
         let lock = Lock::acquire(root)?;
         recover_online(root)?;
         let app_lock = Lock::manager(plan.target.parent().unwrap())?;
+        require_current_plan(root, &plan)?;
         idle(&plan.target)?;
         if inventory(&plan.stage, 1024 * 1024 * 1024)? != plan.after
             || (if present(&plan.target) {
@@ -1264,10 +1437,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn verified_snapshot_rejects_modified_signed_instructions() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    pub(super) fn signed_fixture(root: &Path) -> PathBuf {
         let app = root.join("Original.app");
         let executable = app.join("Contents/MacOS/manager");
         let instructions = app.join("Contents/Resources/instructions/initialize.txt");
@@ -1289,7 +1459,16 @@ mod tests {
             8192,
         )
         .unwrap();
+        app
+    }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verified_snapshot_rejects_modified_signed_instructions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let app = signed_fixture(&root);
+        let instructions = app.join("Contents/Resources/instructions/initialize.txt");
         let valid = root.join("Verified.app");
         copy_verified_app(&app, &valid).unwrap();
         write(&instructions, b"modified instructions").unwrap();
@@ -1456,6 +1635,54 @@ mod tests {
         write_json(&root.join("manager-journal.json"), &plan).unwrap();
         (temp, root, plan)
     }
+    #[test]
+    fn a_recovered_review_needs_a_new_prepared_receipt_before_cancellation() {
+        let (_temp, root, plan) = coordinated_fixture();
+        let path = root.join("manager-outcome.json");
+        mark_prepared(&root, &plan).unwrap();
+        let original: Value = json(&path).unwrap();
+        assert_eq!(original, prepared_receipt(&plan.id, false));
+        write_json(
+            &root.join("manager-recovery.json"),
+            &json!({"state":"recovered","preparation_id":plan.id}),
+        )
+        .unwrap();
+        assert_ne!(original, prepared_receipt(&plan.id, true));
+        mark_prepared(&root, &plan).unwrap();
+        assert_eq!(
+            json::<Value>(&path).unwrap(),
+            prepared_receipt(&plan.id, true)
+        );
+    }
+    #[test]
+    fn stale_coordinator_cannot_overwrite_another_preparation_or_a_cancellation() {
+        let (_temp, root, mut plan) = coordinated_fixture();
+        drop(Lock::acquire(&root).unwrap());
+        let prepared = root.join("manager-prepared.json");
+        let outcome = root.join("manager-outcome.json");
+        let original = review_id(&plan).unwrap();
+        write_json(&prepared, &plan).unwrap();
+        mark_prepared(&root, &plan).unwrap();
+        let receipt = fs::read(&outcome).unwrap();
+        assert!(activate_online(&root, &original, 0).is_err());
+        assert_eq!(fs::read(&outcome).unwrap(), receipt);
+        let failure = Err("test restart failed".to_string());
+        record_outcome(&root, &original, &failure).unwrap();
+        assert_eq!(
+            json::<Value>(&outcome).unwrap()["error"],
+            "test restart failed"
+        );
+        plan.id = uuid::Uuid::new_v4().to_string();
+        write_json(&prepared, &plan).unwrap();
+        mark_prepared(&root, &plan).unwrap();
+        let later = fs::read(&outcome).unwrap();
+        record_outcome(&root, &original, &failure).unwrap();
+        assert_eq!(fs::read(&outcome).unwrap(), later);
+        fs::remove_file(prepared).unwrap();
+        assert!(record_outcome(&root, &original, &failure).is_err());
+        assert_eq!(fs::read(&outcome).unwrap(), later);
+    }
+
     #[test]
     fn saved_update_requires_an_online_commit_bound_to_this_installation() {
         let (_temp, root, mut plan) = coordinated_fixture();

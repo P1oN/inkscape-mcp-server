@@ -9,7 +9,7 @@ use inkscape_mcp_rust::update::{
 };
 use serde_json::{Value, json};
 use std::{env, path::PathBuf};
-const HELP: &str = "inkscape-mcp — permanent MCP launcher and updater\n\nNo arguments: start MCP (offline; JSON-RPC only on stdout).\n  update --check            Show installed and available versions (read-only)\n  update --instructions     Update server text and merge managed skills\n  update --runtime          Update the complete compatible runtime\n  update                    Update a compatible runtime/instruction pair\n  rollback                  Restore the preceding pair and owned skill state\n  disconnect --client NAME  Remove an owned Codex/Claude binding (runtime-independent)\n  uninstall                 Disconnect owned clients and archive the installation/skills\n  --version                 Show selected runtime/text/launcher identity\n  connection-check --install-dir DIR --json  Check a connection without changing it\n  install-inspect           Read installation and client discovery\n  install-prepare           Prepare a bounded installation request from stdin JSON\n  install-activate --preparation ID  Activate the reviewed prepared installation\n  install-recover           Recover interrupted installation changes\n  manager-online-check      Read eligible Manager metadata independently\n  manager-online-prepare    Download/verify a Manager for explicit Review\n  manager-online-activate   Internal reviewed restart handoff (retained helper only)\n  manager-prepare           Stage the bundled per-user Manager application\n  manager-activate --preparation ID --parent-pid PID  Replace after Manager exits\n  migrate --source DIR      Migrate a configured source/ready installation once\n\nOptions: --install-dir DIR (isolated installation), --channel stable|prerelease,\n         --release TAG (explicit immutable release), --json (structured result).\nDefault channel: stable. Prereleases require --channel prerelease.\nReconnect clients after activation; running MCP/Inkscape sessions retain their helpers.\nExit codes: 0 success/no update, 1 failed operation, 2 invalid arguments. Never prompts.\nAdd INSTALL_DIR/bin to PATH, or use its absolute inkscape-mcp path.";
+const HELP: &str = "inkscape-mcp — permanent MCP launcher and updater\n\nNo arguments: start MCP (offline; JSON-RPC only on stdout).\n  update --check            Show installed and available versions (read-only)\n  update --instructions     Update server text and merge managed skills\n  update --runtime          Update the complete compatible runtime\n  update                    Update a compatible runtime/instruction pair\n  rollback                  Restore the preceding pair and owned skill state\n  disconnect --client NAME  Remove an owned Codex/Claude binding (runtime-independent)\n  uninstall                 Review removal of this connection and its owned client settings\n  uninstall --preparation ID  Apply a matching removal review and keep a private backup\n  --version                 Show selected runtime/text/launcher identity\n  connection-check --install-dir DIR --json  Check a connection without changing it\n  install-inspect           Read installation and client discovery\n  install-prepare           Prepare a bounded installation request from stdin JSON\n  install-activate --preparation ID  Activate the reviewed prepared installation\n  install-recover           Recover interrupted installation changes\n  manager-online-check      Read eligible Manager metadata independently\n  manager-online-prepare    Download/verify a Manager for explicit Review\n  manager-online-activate   Internal reviewed restart handoff (retained helper only)\n  manager-prepare           Stage the bundled per-user Manager application\n  manager-cancel --preparation ID  Discard the pending local Manager move\n  manager-online-cancel --preparation ID  Discard a pending Manager update\n  manager-activate --preparation ID --parent-pid PID  Replace after Manager exits\n  migrate --source DIR      Migrate a configured source/ready installation once\n\nOptions: --install-dir DIR (isolated installation), --channel stable|prerelease,\n         --release TAG (explicit immutable release), --json (structured result).\nDefault channel: stable. Prereleases require --channel prerelease.\nReconnect clients after activation; running MCP/Inkscape sessions retain their helpers.\nExit codes: 0 success/no update, 1 failed operation, 2 invalid arguments. Never prompts.\nAdd INSTALL_DIR/bin to PATH, or use its absolute inkscape-mcp path.";
 struct Options {
     client: Option<String>,
     action: String,
@@ -112,6 +112,24 @@ fn parse() -> Result<Options> {
     if options.action == "connection-check" && (!options.json || !seen.contains("--install-dir")) {
         return Err("usage: connection-check --install-dir DIR --json".into());
     }
+    if matches!(
+        options.action.as_str(),
+        "uninstall" | "manager-cancel" | "manager-online-cancel"
+    ) && seen
+        .iter()
+        .any(|key| !matches!(key.as_str(), "--install-dir" | "--preparation" | "--json"))
+    {
+        return Err("Only --install-dir, --preparation and --json apply to this command.".into());
+    }
+    if matches!(
+        options.action.as_str(),
+        "manager-cancel" | "manager-online-cancel"
+    ) && (!seen.contains("--install-dir") || !seen.contains("--preparation"))
+    {
+        return Err(
+            "Cancelling a Manager preparation requires --install-dir and --preparation.".into(),
+        );
+    }
     if !matches!(
         options.action.as_str(),
         "" | "--help"
@@ -127,6 +145,8 @@ fn parse() -> Result<Options> {
             | "install-activate"
             | "install-recover"
             | "manager-prepare"
+            | "manager-cancel"
+            | "manager-online-cancel"
             | "manager-activate"
             | "manager-check"
             | "manager-online-check"
@@ -160,10 +180,16 @@ fn parse() -> Result<Options> {
     if options.preparation.is_some()
         && !matches!(
             options.action.as_str(),
-            "install-activate" | "manager-activate" | "manager-online-activate" | "update"
+            "install-activate"
+                | "manager-activate"
+                | "manager-online-activate"
+                | "update"
+                | "manager-cancel"
+                | "manager-online-cancel"
+                | "uninstall"
         )
     {
-        return Err("--preparation only applies to install-activate".into());
+        return Err("--preparation does not apply to this command".into());
     }
     if options.parent_pid.is_some()
         && !matches!(
@@ -192,6 +218,29 @@ fn run(options: &Options) -> Result<Value> {
     let root = &options.root;
     use inkscape_mcp_rust::update::installer;
     match options.action.as_str() {
+        "uninstall" => {
+            use inkscape_mcp_rust::update::uninstall;
+            return match options.preparation.as_deref() {
+                None => uninstall::review(root),
+                Some(review) => uninstall::apply(root, review),
+            };
+        }
+        "manager-cancel" | "manager-online-cancel" => {
+            use inkscape_mcp_rust::update::manager_app::{PreparationKind, cancel_preparation};
+            let kind = if options.action == "manager-cancel" {
+                PreparationKind::Offline
+            } else {
+                PreparationKind::Online
+            };
+            return cancel_preparation(
+                root,
+                options
+                    .preparation
+                    .as_deref()
+                    .ok_or("missing preparation ID")?,
+                kind,
+            );
+        }
         "connection-check" => {
             return serde_json::to_value(inkscape_mcp_rust::update::diagnostics::check(root))
                 .map_err(|_| "cannot encode diagnostics".into());
@@ -232,7 +281,7 @@ fn run(options: &Options) -> Result<Value> {
             );
         }
         "manager-online-activate" => {
-            let result = inkscape_mcp_rust::update::manager_app::activate_online(
+            return inkscape_mcp_rust::update::manager_app::activate_online(
                 root,
                 options
                     .preparation
@@ -240,13 +289,6 @@ fn run(options: &Options) -> Result<Value> {
                     .ok_or("Manager review required")?,
                 options.parent_pid.ok_or("Manager parent required")?,
             );
-            // Retain a concrete result even after the UI exits or its pipe closes.
-            let status = match &result {
-                Ok(value) => value.clone(),
-                Err(error) => json!({"error":error}),
-            };
-            write_json(&root.join("manager-outcome.json"), &status)?;
-            return result;
         }
         "manager-prepare" => return inkscape_mcp_rust::update::manager_app::prepare(root),
         "manager-activate" => {
@@ -354,44 +396,6 @@ fn run(options: &Options) -> Result<Value> {
     if transaction::recover(root, &settings)? {
         eprintln!("Restored the preceding installation after an interrupted update.");
     }
-    if options.action == "uninstall" {
-        let clients: Vec<String> = inkscape_mcp_rust::update::storage::json(
-            &root.join("backups/legacy-configuration/clients.json"),
-        )?;
-        inkscape_mcp_rust::client_management::disconnect_owned_bindings(
-            &clients,
-            &root.join("bin/inkscape-mcp-launcher"),
-        )
-        .map_err(|e| e.to_string())?;
-        for (index, skill) in settings.skills.iter().enumerate() {
-            if !skill.exists() {
-                continue;
-            }
-            let owner = String::from_utf8(inkscape_mcp_rust::update::instructions::read(
-                &skill.join(".inkscape-mcp-owner"),
-                8192,
-            )?)
-            .map_err(|e| e.to_string())?;
-            if owner.trim() == root.to_string_lossy()
-                || owner.trim() == settings.legacy_skill_owner.to_string_lossy()
-            {
-                inkscape_mcp_rust::update::storage::inventory(skill, 16 * 1024 * 1024)?;
-                std::fs::rename(
-                    skill,
-                    root.join("backups")
-                        .join(format!("removed-skill-{index}-{}", uuid::Uuid::new_v4())),
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-        let backup = root
-            .parent()
-            .ok_or("missing installation parent")?
-            .join(format!("inkscape-mcp-removed-{}", uuid::Uuid::new_v4()));
-        std::fs::rename(root, &backup).map_err(|e| e.to_string())?;
-        sync_dir(backup.parent().unwrap())?;
-        return Ok(json!({"uninstalled":true,"archive":backup,"client_reconnect_required":true}));
-    }
     if options.action == "rollback" {
         if let Some(result) = installer::rollback_if_selected(root)? {
             return Ok(result);
@@ -450,7 +454,11 @@ fn main() {
                         value["skipped_skills"]
                     );
                 }
-                if value["client_reconnect_required"] == true {
+                if value["uninstalled"] == true {
+                    eprintln!(
+                        "Connection removed. Your previous setup is in the archive shown above."
+                    );
+                } else if value["client_reconnect_required"] == true {
                     eprintln!(
                         "Activated. Reconnect your MCP client; reload its skill when indicated."
                     );

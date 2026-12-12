@@ -1,0 +1,320 @@
+//! Temporary Manager files have exactly one owner. Never search for previous
+//! preparations, or infer ownership from the name of an application alone.
+use super::*;
+use std::os::{
+    fd::AsRawFd,
+    unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+};
+
+type Inventory = BTreeMap<String, FileIdentity>;
+const CHANGED: &str = "Manager preparation changed; files preserved.";
+
+pub(super) fn directory(path: &Path) -> Result<fs::File> {
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
+    #[cfg(not(target_os = "macos"))]
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+
+// Refuse special files before reading a plan or receipt. In particular a
+// FIFO must not make an attempted cancellation block indefinitely.
+pub(super) fn regular(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(CHANGED.into());
+    }
+    Ok(meta)
+}
+
+fn same_dir(file: &fs::File, path: &Path) -> Result<()> {
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    let current = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !current.is_dir()
+        || current.dev() != opened.dev()
+        || current.ino() != opened.ino()
+        || current.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Only the private extraction directory is disposable as a unit. The
+/// adjacent application stage must additionally match the approved inventory.
+pub(super) struct Scratch {
+    path: PathBuf,
+    dir: fs::File,
+    stage: Option<Inventory>,
+    armed: bool,
+}
+
+impl Scratch {
+    pub(super) fn create(path: &Path, stage: Option<&Inventory>) -> Result<Self> {
+        destination_parent(path.parent().ok_or(CHANGED)?)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| e.to_string())?;
+        let dir = directory(path)?;
+        same_dir(&dir, path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            dir,
+            stage: stage.cloned(),
+            armed: true,
+        })
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(super) fn keep(mut self) {
+        self.armed = false;
+    }
+    pub(super) fn close(mut self) -> Result<()> {
+        self.armed = false;
+        self.discard()
+    }
+    fn discard(&self) -> Result<()> {
+        if let Some(files) = &self.stage {
+            // A failed copy may have populated only part of its inventory.
+            remove_stage(&self.path, &self.dir, files, false)
+        } else {
+            guarded(&self.path)?;
+            same_dir(&self.dir, &self.path)?;
+            fs::remove_dir_all(&self.path).map_err(|e| e.to_string())
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.discard();
+        }
+    }
+}
+
+pub(super) fn unpack(archive: &Path, base: &Path) -> Result<Scratch> {
+    let path = base.join(format!(".manager-extract-{}.noindex", uuid::Uuid::new_v4()));
+    let unpack = Scratch::create(&path, None)?;
+    super::super::archive::extract(archive, unpack.path(), Path::new("inkscape-mcp-launcher"))
+        .map_err(|e| e.to_string())?;
+    Ok(unpack)
+}
+
+/// Delete only the recorded names, children first. A late addition stays in
+/// place and prevents the final rmdir. Never follow a replaced ancestor.
+fn unlink(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    let parent = directory(path.parent().ok_or(CHANGED)?)?;
+    let name = std::ffi::CString::new(path.file_name().ok_or(CHANGED)?.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: Both operations address a single component relative to the same pinned
+    // directory. fstatat initializes stat on success and does not follow links.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_dev as u64 != expected.dev()
+        || stat.st_ino != expected.ino()
+        || (expected.is_file()
+            && (stat.st_nlink != 1
+                || stat.st_size as u64 != expected.len()
+                || stat.st_ctime != expected.ctime()
+                || stat.st_ctime_nsec != expected.ctime_nsec()))
+    {
+        return Err(CHANGED.into());
+    }
+    let flags = if expected.is_dir() {
+        libc::AT_REMOVEDIR
+    } else {
+        0
+    };
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+fn remove_stage(stage: &Path, dir: &fs::File, expected: &Inventory, complete: bool) -> Result<()> {
+    same_dir(dir, stage)?;
+    let device = dir.metadata().map_err(|e| e.to_string())?.dev();
+    let mut pending = vec![stage.to_owned()];
+    let mut checked = Vec::new();
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(path) = pending.pop() {
+        super::super::instructions::guarded_read(&path)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.dev() != device || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(CHANGED.into());
+        }
+        let relative = path
+            .strip_prefix(stage)
+            .map_err(|_| CHANGED)?
+            .to_str()
+            .ok_or(CHANGED)?;
+        if meta.is_dir() {
+            if !relative.is_empty() {
+                let prefix = format!("{relative}/");
+                if !expected
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(s, _)| s.starts_with(&prefix))
+                {
+                    return Err(CHANGED.into());
+                }
+            }
+            for child in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                if pending.len() + checked.len() >= 49_999 {
+                    return Err("Manager stage exceeds cleanup entry limit.".into());
+                }
+                pending.push(child.map_err(|e| e.to_string())?.path());
+            }
+        } else {
+            let id = expected.get(relative).ok_or(CHANGED)?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.len() != id.bytes
+                || id.bytes > 1024 * 1024 * 1024 - bytes
+            {
+                return Err(CHANGED.into());
+            }
+            bytes += id.bytes;
+            if FileIdentity::of(&super::super::instructions::read(&path, id.bytes)?) != *id {
+                return Err(CHANGED.into());
+            }
+            count += 1;
+        }
+        checked.push((path, meta));
+    }
+    if complete && (expected.is_empty() || count != expected.len()) {
+        return Err(CHANGED.into());
+    }
+    idle(stage)?;
+    same_dir(dir, stage)?;
+    for (path, meta) in checked.into_iter().rev() {
+        unlink(&path, &meta)?;
+    }
+    sync_dir(stage.parent().ok_or(CHANGED)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreparationKind {
+    Offline,
+    Online,
+}
+
+/// Cancel only the current app's matching unactivated review. In particular,
+/// the online archive, bootstrap backups and the recovery plan are not scratch.
+pub fn cancel_preparation(root: &Path, id: &str, expected: PreparationKind) -> Result<Value> {
+    if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+        return Err("Invalid Manager preparation ID.".into());
+    }
+    let source = current_app()?;
+    guarded(&root.join("update.lock"))?;
+    let _root_lock = Lock::acquire(root)?;
+    regular(&root.join("manager-prepared.json"))?;
+    let plan = load(root, "manager-prepared.json")?;
+    let _app_lock = Lock::manager(&plan_parent(&plan)?)?;
+    cancel_from(root, &plan, &source, id, expected)
+}
+
+fn cancel_from(
+    root: &Path,
+    plan: &Plan,
+    source: &Path,
+    id: &str,
+    expected: PreparationKind,
+) -> Result<Value> {
+    no_other_transaction(root)?;
+    if plan.id != id
+        || plan.source != source
+        || source.starts_with(&plan.stage)
+        || source.starts_with(&plan.backup)
+        || root.starts_with(&plan.stage)
+        || plan.online.is_some() != (expected == PreparationKind::Online)
+        || !absent(&plan.backup)
+    {
+        return Err(CHANGED.into());
+    }
+    let dir = directory(&plan.stage)?;
+    let prepared = root.join("manager-prepared.json");
+    let metadata = regular(&prepared)?;
+    let recovery = root.join("manager-recovery.json");
+    for receipt in [&recovery, &root.join("manager-last.json")] {
+        if !absent(receipt) {
+            regular(receipt)?;
+        }
+    }
+    // An online rollback can be reviewed again. Its signed stage may be
+    // discarded only after a fresh, matching prepared outcome below.
+    let recovered = !absent(&recovery)
+        && json::<Value>(&recovery)?["preparation_id"]
+            .as_str()
+            .ok_or(CHANGED)?
+            == id;
+    if plan.online.is_none() && recovered
+        || !absent(&root.join("manager-last.json")) && load(root, "manager-last.json")?.id == id
+    {
+        return Err("A completed or recovered Manager preparation cannot be cancelled.".into());
+    }
+    regular(&source.join("Contents/Info.plist"))?;
+    verify(source)?;
+    if let Some(online) = &plan.online {
+        idle(&base(root, plan))?;
+        regular(&root.join("manager-outcome.json"))?;
+        if online.profile != profile()?
+            || json::<Value>(&root.join("manager-outcome.json"))? != prepared_receipt(id, recovered)
+        {
+            return Err(CHANGED.into());
+        }
+        // Cancellation never needs to execute the downloaded helper.
+        regular(&plan.stage.join("Contents/Info.plist"))?;
+        verify(&plan.stage)?;
+        if crate::client_management::signature_team(&plan.stage)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != Some(release::PUBLISHER)
+        {
+            return Err(CHANGED.into());
+        }
+    } else if source == plan.target || inventory(source, 1024 * 1024 * 1024)? != plan.after {
+        return Err(CHANGED.into());
+    }
+    if match &plan.before {
+        Some(before) => inventory(&plan.target, 1024 * 1024 * 1024)? != *before,
+        None => !absent(&plan.target),
+    } {
+        return Err(CHANGED.into());
+    }
+    no_other_transaction(root)?;
+    if !absent(&plan.backup) {
+        return Err(CHANGED.into());
+    }
+    require_current_plan(root, plan)?;
+    remove_stage(&plan.stage, &dir, &plan.after, true)?;
+    require_current_plan(root, plan)?;
+    unlink(&prepared, &metadata)?;
+    sync_dir(root)?;
+    Ok(json!({"manager_cancelled":true,"preparation_id":id,"stage_removed":true}))
+}
+
+#[cfg(test)]
+mod tests;

@@ -550,6 +550,32 @@ fn native_signed_manager_replacement_restart_and_recovery() {
     assert!(responsive.checked.get());
     let plan = load(&root, "manager-prepared.json").unwrap();
     assert_eq!(plan.online.as_ref().unwrap().bootstrap.len(), 3);
+    // Reopening a matching review must not create a second stage or fetch
+    // the asset again. A different channel cannot replace the saved plan.
+    responsive.checked.set(false);
+    let repeated = prepare_online_verified(
+        &root,
+        &old,
+        manifest.clone(),
+        "prerelease",
+        &responsive,
+        &helper,
+    )
+    .unwrap();
+    assert_eq!(repeated, prepared);
+    assert!(
+        prepare_online_verified(
+            &root,
+            &old,
+            manifest.clone(),
+            "stable",
+            &responsive,
+            &helper,
+        )
+        .is_err()
+    );
+    assert!(!responsive.checked.get());
+    require_current_plan(&root, &plan).unwrap();
     // Real publication and rollback through each durable state, followed by actual
     // permanent-launcher discovery against the current contract and workspace call.
     for boundary in [
@@ -635,6 +661,10 @@ fn native_signed_manager_replacement_restart_and_recovery() {
     );
     assert!(first.try_wait().unwrap().is_none() && second.try_wait().unwrap().is_none());
     assert!(!root.join("manager-journal.json").exists());
+    assert_eq!(
+        json::<Value>(&root.join("manager-outcome.json")).unwrap(),
+        prepared_receipt(&plan.id, false)
+    );
     write(&first_marker, b"owned exit").unwrap();
     write(&second_marker, b"owned exit").unwrap();
     assert!(first.wait().unwrap().success());
