@@ -28,7 +28,7 @@ pub struct Selector {
     pub previous: Option<Pair>,
     pub channel: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub legacy_skill_owner: PathBuf,
@@ -329,6 +329,16 @@ pub fn bootstrap_identity(bytes: &[u8]) -> BootstrapIdentity {
         executable: FileIdentity::of(bytes),
     }
 }
+pub(super) const BOOTSTRAP_BINARIES: [&str; 2] = ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"];
+
+pub(super) fn bootstrap_executable(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    BOOTSTRAP_BINARIES.iter().all(|name| {
+        fs::symlink_metadata(root.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o100 != 0)
+    })
+}
+
 /// Discovery reports saved bootstrap identity only after matching its actual bytes.
 /// Never execute an old launcher merely to learn its version.
 pub fn installation_report(root: &Path, active: &Selector) -> Value {
@@ -336,6 +346,10 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
     result["installer_build"] = result["launcher_build"].clone();
     result["launcher_build"] = Value::Null;
     result["launcher_revision"] = Value::Null;
+    if !bootstrap_executable(root) {
+        result["bootstrap_damaged"] = json!(true);
+        return result;
+    }
     let identity = root.join("bootstrap.json");
     if identity.exists() || identity.is_symlink() {
         let verified = (|| -> Result<BootstrapIdentity> {
@@ -351,7 +365,7 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
             {
                 return Err("invalid bootstrap identity".into());
             }
-            for name in ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"] {
+            for name in BOOTSTRAP_BINARIES {
                 if FileIdentity::of(&read(&root.join(name), saved.executable.bytes)?)
                     != saved.executable
                 {
@@ -367,10 +381,6 @@ pub fn installation_report(root: &Path, active: &Selector) -> Value {
             }
             Err(_) => result["bootstrap_damaged"] = json!(true),
         }
-    } else if !root.join("bin/inkscape-mcp-launcher").is_file()
-        || !root.join("bin/inkscape-mcp").is_file()
-    {
-        result["bootstrap_damaged"] = json!(true);
     }
     result
 }
@@ -440,7 +450,7 @@ fn installed_bootstrap(root: &Path) -> Result<Option<(PathBuf, FileIdentity)>> {
         return Err("unsupported bootstrap identity".into());
     }
     saved.executable.validate(128 * 1024 * 1024)?;
-    for name in ["bin/inkscape-mcp-launcher", "bin/inkscape-mcp"] {
+    for name in BOOTSTRAP_BINARIES {
         if FileIdentity::of(&read(&root.join(name), saved.executable.bytes)?) != saved.executable {
             return Err("bootstrap bytes changed".into());
         }

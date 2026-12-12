@@ -28,6 +28,27 @@ pub struct Request {
     #[serde(default)]
     pub legacy_source: Option<PathBuf>,
     pub channel: String,
+    #[serde(default)]
+    pub configure_only: bool,
+    #[serde(default)]
+    pub expect_installed: Option<bool>,
+    #[serde(default)]
+    pub expected_connected: Vec<String>,
+    #[serde(default)]
+    pub workspace_changed: bool,
+    #[serde(default)]
+    pub inkscape_changed: bool,
+}
+
+impl Request {
+    fn keep_registration(&self, name: &str, status: &str) -> Result<bool> {
+        if status != "selected" && self.expected_connected.iter().any(|client| client == name) {
+            return Err(format!(
+                "{name} connection changed since inspection. Inspect it again before continuing."
+            ));
+        }
+        Ok(self.configure_only && status == "selected")
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +65,10 @@ struct Prepared {
     id: String,
     changes: Vec<Change>,
     selector: Selector,
+    // Only the reviewed preparation carries these guards. Keep the recovery journal
+    // readable by the permanent launcher that this operation deliberately preserves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<ConfigurationReview>,
     #[serde(default)]
     observations: BTreeMap<PathBuf, Option<FileIdentity>>,
     #[serde(default)]
@@ -51,6 +76,51 @@ struct Prepared {
     #[serde(default)]
     missing_sources: Vec<PathBuf>,
 }
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationReview {
+    baseline: RetainedInstallation,
+    inkscape: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedInstallation {
+    active: FileIdentity,
+    settings: FileIdentity,
+    bootstrap: Option<FileIdentity>,
+    launcher: FileIdentity,
+    clients: Option<FileIdentity>,
+}
+
+fn retained_installation(root: &Path) -> Result<RetainedInstallation> {
+    if [
+        "installation-journal.json",
+        "transaction.json",
+        "manager-journal.json",
+    ]
+    .iter()
+    .any(|name| present(&root.join(name)))
+    {
+        return Err("Recover the interrupted installation before configuring clients.".into());
+    }
+    let required = |name: &str| {
+        optional(&root.join(name))?
+            .ok_or_else(|| format!("Missing {name}. Repair this installation first."))
+    };
+    let launcher = required("bin/inkscape-mcp-launcher")?;
+    if required("bin/inkscape-mcp")? != launcher || !bootstrap_executable(root) {
+        return Err("The installed launcher needs repair before configuring clients.".into());
+    }
+    Ok(RetainedInstallation {
+        active: required("active.json")?,
+        settings: required("settings.json")?,
+        bootstrap: optional(&root.join("bootstrap.json"))?,
+        launcher,
+        clients: optional(&root.join("backups/legacy-configuration/clients.json"))?,
+    })
+}
+
 fn present(path: &Path) -> bool {
     path.exists() || path.is_symlink()
 }
@@ -64,7 +134,32 @@ pub(super) fn optional(path: &Path) -> Result<Option<FileIdentity>> {
     }
     Ok(Some(FileIdentity::of(&read(path, 128 * 1024 * 1024)?)))
 }
-fn verify_observations(plan: &Prepared) -> Result<()> {
+impl Prepared {
+    fn changes_selection(&self, root: &Path) -> bool {
+        let active = root.join("active.json");
+        self.changes
+            .iter()
+            .any(|change| change.destination == active)
+    }
+}
+
+fn verify_observations(root: &Path, plan: &Prepared) -> Result<()> {
+    if let Some(retained) = &plan.retained
+        && (retained_installation(root)? != retained.baseline
+            || selector(root)? != plan.selector
+            || plan.changes.iter().any(|change| {
+                [
+                    "active.json",
+                    "bootstrap.json",
+                    "bin/inkscape-mcp",
+                    "bin/inkscape-mcp-launcher",
+                ]
+                .iter()
+                .any(|name| change.destination == root.join(name))
+            }))
+    {
+        return Err("installation changed after review; prepare again".into());
+    }
     for (path, expected) in &plan.observations {
         if optional(path)? != *expected {
             return Err("client configuration changed after review; prepare again".into());
@@ -263,6 +358,7 @@ pub fn inspect(root: &Path) -> Result<Value> {
                 }
                 let settings: Settings = super::storage::json(&root.join("settings.json"))?;
                 configured_engine = saved_engine(&settings);
+                result["saved_inkscape_missing"] = json!(configured_engine.is_none());
                 result["workspace"] = json!(
                     settings
                         .environment
@@ -305,6 +401,7 @@ pub fn inspect_legacy(root: &Path, source: &Path) -> Result<Value> {
         .and_then(|p| p.to_str().map(str::to_owned))
     );
     result["inkscape"] = json!(saved_engine(&settings));
+    result["saved_inkscape_missing"] = json!(result["inkscape"].is_null());
     let metadata: Value =
         super::storage::json(&crate::runtime_layout::library(&package).join("package.json"))?;
     result["legacy_build"] = metadata["build_info"].clone();
@@ -365,6 +462,57 @@ fn binding_allowed(
     }
     Ok(false)
 }
+fn file_mode(path: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChangeState {
+    Before,
+    Published,
+    Conflict,
+}
+
+impl Change {
+    // The journal's mode always restores the previous permissions. Only the
+    // two bundled launchers need owner execute permission at publication.
+    fn published_mode(&self, root: &Path) -> u32 {
+        if BOOTSTRAP_BINARIES
+            .iter()
+            .any(|name| self.destination == root.join(name))
+        {
+            self.mode | 0o100
+        } else {
+            self.mode
+        }
+    }
+
+    fn state(&self, root: &Path) -> Result<ChangeState> {
+        let actual = optional(&self.destination)?;
+        let published = self.published_mode(root);
+        // The hashes can be identical on both sides of a launcher repair.
+        let mode = if self.mode != published && actual.is_some() {
+            Some(file_mode(&self.destination)?)
+        } else {
+            None
+        };
+        Ok(
+            if actual == self.before && mode.is_none_or(|m| m == self.mode) {
+                ChangeState::Before
+            } else if actual.as_ref() == Some(&self.after) && mode.is_none_or(|m| m == published) {
+                ChangeState::Published
+            } else {
+                ChangeState::Conflict
+            },
+        )
+    }
+}
+
+// Online Manager transactions use their own activation and recovery logic.
+// Preserve their existing behavior, including byte-identical no-ops.
 pub(super) fn add(
     root: &Path,
     base: &Path,
@@ -372,6 +520,30 @@ pub(super) fn add(
     destination: PathBuf,
     bytes: &[u8],
     executable: bool,
+) -> Result<()> {
+    let mode = if executable { 0o700 } else { 0o600 };
+    stage_file(
+        root,
+        base,
+        changes,
+        destination,
+        bytes,
+        FileMode::Preserve(mode),
+    )
+}
+
+enum FileMode {
+    Preserve(u32),
+    BundledLauncher,
+}
+
+fn stage_file(
+    root: &Path,
+    base: &Path,
+    changes: &mut Vec<Change>,
+    destination: PathBuf,
+    bytes: &[u8],
+    mode: FileMode,
 ) -> Result<()> {
     ancestor(&destination)?;
     if !allowed(root, &destination)?
@@ -382,35 +554,34 @@ pub(super) fn add(
     }
     let before = optional(&destination)?;
     let after = FileIdentity::of(bytes);
-    if before.as_ref() == Some(&after) {
-        return Ok(());
-    }
-    let index = changes.len();
-    if let Some(id) = &before {
-        write(
-            &base.join(format!("before-{index}")),
-            &read(&destination, id.bytes)?,
-        )?;
-    }
-    write(&base.join(format!("after-{index}")), bytes)?;
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if before.is_some() {
-        fs::metadata(&destination)
-            .map_err(|e| e.to_string())?
-            .permissions()
-            .mode()
-            & 0o777
-    } else if executable {
-        0o700
+    let original_mode = if before.is_some() {
+        file_mode(&destination)?
     } else {
-        0o600
+        match mode {
+            FileMode::Preserve(default) => default,
+            FileMode::BundledLauncher => 0o700,
+        }
     };
-    changes.push(Change {
+    let change = Change {
         destination,
         before,
         after,
-        mode,
-    });
+        mode: original_mode,
+    };
+    if change.before.as_ref() == Some(&change.after)
+        && (matches!(mode, FileMode::Preserve(_)) || change.published_mode(root) == original_mode)
+    {
+        return Ok(());
+    }
+    let index = changes.len();
+    if let Some(id) = &change.before {
+        write(
+            &base.join(format!("before-{index}")),
+            &read(&change.destination, id.bytes)?,
+        )?;
+    }
+    write(&base.join(format!("after-{index}")), bytes)?;
+    changes.push(change);
     Ok(())
 }
 fn loaded(root: &Path, journal: &str) -> Result<(Prepared, PathBuf)> {
@@ -440,30 +611,12 @@ fn loaded(root: &Path, journal: &str) -> Result<(Prepared, PathBuf)> {
     }
     Ok((plan, base))
 }
-/// Preparation may stage immutable files but never changes client bindings or selection.
-pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
-    super::progress::stage(
-        "prerequisites",
-        "Checking prerequisites and preservation guards…",
-    );
-    ancestor(root)?;
-    if !matches!(request.channel.as_str(), "stable" | "prerelease")
-        || request.clients.is_empty()
-        || request.clients.len() > 2
-        || request
-            .clients
-            .iter()
-            .any(|n| !matches!(n.as_str(), "codex" | "claude"))
-        || request.clients.iter().collect::<BTreeSet<_>>().len() != request.clients.len()
-    {
-        return Err("choose one or both supported clients and a valid channel".into());
-    }
+fn validate_package_paths(root: &Path, request: &Request) -> Result<()> {
     let bundled_package = instructions::bundled_manager_input(&request.package);
     let bundled_instructions = instructions::bundled_manager_input(&request.instructions);
     for (path, bundled) in [
         (&request.package, bundled_package),
         (&request.instructions, bundled_instructions),
-        (&request.workspace, false),
     ] {
         if bundled {
             instructions::guarded_read(path)?;
@@ -477,30 +630,86 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
             );
         }
     }
-    external_engine(&request.inkscape)?;
-    if request.inkscape.starts_with(root) {
+    Ok(())
+}
+
+fn validate_profile_paths(root: &Path, workspace: &Path, inkscape: &Path) -> Result<()> {
+    ancestor(workspace)?;
+    guarded(workspace)?;
+    if root.starts_with(workspace) || workspace.starts_with(root) {
+        return Err("installation overlaps package, instructions, workspace or Inkscape".into());
+    }
+    external_engine(inkscape)?;
+    if inkscape.starts_with(root) {
         return Err("Inkscape overlaps the installation".into());
     }
-    if !request.workspace.is_dir()
-        || !request.inkscape.is_file()
-        || request.inkscape.file_name().is_none_or(|n| n != "inkscape")
+    if !workspace.is_dir()
+        || !inkscape.is_file()
+        || inkscape.file_name().is_none_or(|n| n != "inkscape")
     {
         return Err("choose an existing SVG workspace and Inkscape executable".into());
     }
-    mkdir(root)?;
-    let _lock = Lock::acquire(root)?;
-    recover_locked(root)?;
-    for name in [
-        "bin",
-        "runtime",
-        "instructions",
-        "staging",
-        "backups",
-        "history",
-        "backups/legacy-configuration",
-    ] {
-        mkdir(&root.join(name))?;
+    Ok(())
+}
+
+fn validate_configured_profile(root: &Path, settings: &Settings) -> Result<PathBuf> {
+    settings.validate()?;
+    let workspace = std::env::split_paths(std::ffi::OsStr::new(
+        &settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"],
+    ))
+    .next()
+    .ok_or("choose an SVG workspace")?;
+    let engine = saved_engine(settings).ok_or("Choose an executable Inkscape installation.")?;
+    validate_profile_paths(root, &workspace, &engine)?;
+    Ok(engine)
+}
+
+fn configure_profile(settings: &mut Settings, request: &Request) -> Result<()> {
+    if request.workspace_changed {
+        let saved = std::env::split_paths(std::ffi::OsStr::new(
+            &settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"],
+        ));
+        let roots = std::iter::once(request.workspace.clone())
+            .chain(saved.skip(1).filter(|path| path != &request.workspace));
+        let joined = std::env::join_paths(roots).map_err(|_| "invalid workspace path")?;
+        settings.environment.insert(
+            "INKSCAPE_MCP_WORKSPACE_ROOTS".into(),
+            joined.into_string().map_err(|_| "invalid workspace path")?,
+        );
     }
+    if request.inkscape_changed {
+        external_engine(&request.inkscape)?;
+        if request
+            .inkscape
+            .file_name()
+            .is_none_or(|name| name != "inkscape")
+        {
+            return Err("choose an executable named inkscape".into());
+        }
+        let parent = request
+            .inkscape
+            .parent()
+            .ok_or("missing Inkscape directory")?;
+        let saved = std::env::split_paths(std::ffi::OsStr::new(&settings.environment["PATH"]));
+        let paths = std::iter::once(parent.to_path_buf()).chain(saved.filter(|dir| dir != parent));
+        let joined = std::env::join_paths(paths).map_err(|_| "invalid Inkscape directory")?;
+        settings.environment.insert(
+            "PATH".into(),
+            joined
+                .into_string()
+                .map_err(|_| "invalid Inkscape directory")?,
+        );
+    }
+    settings.validate()
+}
+
+fn prepare_bundled(
+    root: &Path,
+    request: &mut Request,
+    existing: Option<Selector>,
+) -> Result<Selector> {
+    let bundled_package = instructions::bundled_manager_input(&request.package);
+    let bundled_instructions = instructions::bundled_manager_input(&request.instructions);
     super::progress::stage("prepare", "Preparing and verifying bundled files…");
     let offline = tempfile::Builder::new()
         .prefix("offline-")
@@ -528,75 +737,6 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         .map_err(|e| e.to_string())?;
         request.package = staging.join("inkscape-mcp-macos-arm64");
     }
-    let existing = if present(&root.join("active.json")) {
-        Some(selector(root)?)
-    } else {
-        None
-    };
-    if existing.is_none()
-        && [
-            "settings.json",
-            "bootstrap.json",
-            "bin/inkscape-mcp",
-            "bin/inkscape-mcp-launcher",
-        ]
-        .iter()
-        .any(|p| present(&root.join(p)))
-    {
-        return Err("installation root contains unrecognized files; select another root or recover it first".into());
-    }
-    let mut settings = if let Some(source) = &request.legacy_source {
-        ancestor(source)?;
-        if let Some(old) = &existing {
-            let installed: Settings = super::storage::json(&root.join("settings.json"))?;
-            if installed.legacy_skill_owner != *source {
-                return Err("existing installation belongs to another migration source; preserve it or choose another root".into());
-            }
-            let _ = old;
-        }
-        import_settings(source)?.1
-    } else if existing.is_some() {
-        super::storage::json(&root.join("settings.json"))?
-    } else {
-        Settings {
-            format: 1,
-            legacy_skill_owner: root.into(),
-            environment: BTreeMap::from([
-                (
-                    "INKSCAPE_MCP_WORKSPACE_ROOTS".into(),
-                    request
-                        .workspace
-                        .to_str()
-                        .ok_or("invalid workspace")?
-                        .into(),
-                ),
-                (
-                    "PATH".into(),
-                    format!(
-                        "{}:/usr/bin:/bin",
-                        request.inkscape.parent().unwrap().display()
-                    ),
-                ),
-                ("INKSCAPE_MCP_LIVE_ENABLED".into(), "true".into()),
-                ("INKSCAPE_MCP_ENGINE_MODE".into(), "per_call".into()),
-                ("SENTRY_TRACES_SAMPLE_RATE".into(), "0".into()),
-            ]),
-            skills: Vec::new(),
-        }
-    };
-    settings.validate()?;
-    repair_missing_engine(&mut settings, &request.inkscape)?;
-    if std::env::split_paths(std::ffi::OsStr::new(
-        &settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"],
-    ))
-    .any(|workspace| root.starts_with(&workspace) || workspace.starts_with(root))
-    {
-        return Err("installation overlaps the saved drawing workspace".into());
-    }
-    if let Some(old) = &existing {
-        transaction::recover(root, &settings)?;
-        validate_pair(root, &old.current)?;
-    }
     let metadata: Value = super::storage::json(
         &crate::runtime_layout::library(&request.package).join("package.json"),
     )?;
@@ -610,22 +750,28 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         .parent()
         .ok_or("missing bundled resource directory")?
         .join("offline-components.json");
-    let distribution = if present(&offline_metadata) {
+    let (distribution, runtime_distribution) = if present(&offline_metadata) {
         let offline: Value = super::storage::json(&offline_metadata)?;
         if offline["runtime_build"] != metadata["build_info"]["build_id"] {
             return Err("offline runtime metadata differs from the verified package".into());
         }
-        offline["distribution"]
+        let distribution = offline["distribution"]
             .as_str()
             .filter(|tag| identifier(tag))
-            .ok_or("invalid offline distribution identity")?
-            .to_owned()
+            .ok_or("invalid offline distribution identity")?;
+        let runtime = offline
+            .get("runtime_distribution")
+            .unwrap_or(&offline["distribution"])
+            .as_str()
+            .filter(|tag| identifier(tag))
+            .ok_or("invalid offline runtime identity")?;
+        (distribution.to_owned(), runtime.to_owned())
     } else {
-        "bundled".into()
+        ("bundled".into(), "bundled".into())
     };
     let runtime = RuntimeManifest {
         format: 1,
-        distribution_tag: distribution.clone(),
+        distribution_tag: runtime_distribution,
         build_id: metadata["build_info"]["build_id"]
             .as_str()
             .ok_or("missing build")?
@@ -662,7 +808,7 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         channel: existing
             .as_ref()
             .map(|s| s.channel.clone())
-            .unwrap_or(request.channel),
+            .unwrap_or_else(|| request.channel.clone()),
     };
     if let Some(old) = &existing
         && old.current == selected.current
@@ -673,9 +819,275 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
     if let Some(previous) = &selected.previous {
         stage_runtime(root, &runtime_path(root, previous)?, &previous.runtime)?;
     }
+    Ok(selected)
+}
+
+fn verify_launcher(
+    current: &Path,
+    actor: &FileIdentity,
+    launcher: &Path,
+    installed: &FileIdentity,
+) -> Result<()> {
+    if actor != installed {
+        // An explicit bootstrap upgrade may retain an older immutable signed runtime.
+        // Ad-hoc checkpoints require byte identity; independent bootstrap code must
+        // have the same verified Developer ID team as the compatible runtime.
+        let actor_team =
+            crate::client_management::signature_team(current).map_err(|e| e.to_string())?;
+        let runtime_team =
+            crate::client_management::signature_team(launcher).map_err(|e| e.to_string())?;
+        if actor_team.is_none() || actor_team != runtime_team {
+            return Err("installer differs from the verified launcher and has no matching Developer ID team".into());
+        }
+    }
+    Ok(())
+}
+
+fn prepare_bootstrap(
+    root: &Path,
+    base: &Path,
+    changes: &mut Vec<Change>,
+    selected: &Selector,
+) -> Result<()> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Always our bundled executable, never the discovered legacy launcher.
+    let bytes = read(&current, 128 * 1024 * 1024)?;
+    let runtime_launcher = crate::runtime_layout::binary(
+        &crate::runtime_layout::library(&runtime_path(root, &selected.current)?),
+        "inkscape-mcp-launcher",
+    );
+    verify_launcher(
+        &current,
+        &FileIdentity::of(&bytes),
+        &runtime_launcher,
+        &FileIdentity::of(&read(&runtime_launcher, 128 * 1024 * 1024)?),
+    )?;
+    stage_bootstrap(root, base, changes, &bytes)
+}
+
+fn stage_bootstrap(
+    root: &Path,
+    base: &Path,
+    changes: &mut Vec<Change>,
+    bytes: &[u8],
+) -> Result<()> {
+    for name in BOOTSTRAP_BINARIES {
+        stage_file(
+            root,
+            base,
+            changes,
+            root.join(name),
+            bytes,
+            FileMode::BundledLauncher,
+        )?;
+    }
+    add(
+        root,
+        base,
+        changes,
+        root.join("bootstrap.json"),
+        &serde_json::to_vec_pretty(&bootstrap_identity(bytes)).map_err(|e| e.to_string())?,
+        false,
+    )?;
+    Ok(())
+}
+
+/// Preparation may stage immutable files but never changes client bindings or selection.
+pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
+    super::progress::stage(
+        "prerequisites",
+        "Checking prerequisites and preservation guards…",
+    );
+    ancestor(root)?;
+    if !matches!(request.channel.as_str(), "stable" | "prerelease")
+        || request.clients.is_empty()
+        || request.clients.len() > 2
+        || request.expected_connected.len() > request.clients.len()
+        || request
+            .expected_connected
+            .iter()
+            .any(|name| !request.clients.contains(name))
+        || request
+            .expected_connected
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != request.expected_connected.len()
+        || request
+            .clients
+            .iter()
+            .any(|n| !matches!(n.as_str(), "codex" | "claude"))
+        || request.clients.iter().collect::<BTreeSet<_>>().len() != request.clients.len()
+    {
+        return Err("choose one or both supported clients and a valid channel".into());
+    }
+    if request.configure_only {
+        if request.legacy_source.is_some() || !present(&root.join("active.json")) {
+            return Err("Configure requires an existing installation without migration.".into());
+        }
+    } else {
+        if (request.workspace_changed || request.inkscape_changed)
+            && request.legacy_source.is_none()
+            && request.expect_installed != Some(true)
+        {
+            return Err("Path changes require a saved profile.".into());
+        }
+        validate_profile_paths(root, &request.workspace, &request.inkscape)?;
+        validate_package_paths(root, &request)?;
+    }
+    mkdir(root)?;
+    let _lock = Lock::acquire(root)?;
+    if !request.configure_only {
+        recover_locked(root)?;
+    }
+    // A folder inspected as empty may now contain another Manager's installation.
+    // Guard the wizard's intent under the same lock as selection and staging.
+    let installed = present(&root.join("active.json"));
+    if request
+        .expect_installed
+        .is_some_and(|expected| expected != installed)
+    {
+        return Err(
+            "The installation changed since inspection. Inspect it again before continuing.".into(),
+        );
+    }
+    let baseline = request
+        .configure_only
+        .then(|| retained_installation(root))
+        .transpose()?;
+    for name in [
+        "bin",
+        "runtime",
+        "instructions",
+        "staging",
+        "backups",
+        "history",
+        "backups/legacy-configuration",
+    ] {
+        mkdir(&root.join(name))?;
+    }
+    let mut existing = if installed {
+        Some(selector(root)?)
+    } else {
+        None
+    };
+    if existing.is_none()
+        && [
+            "settings.json",
+            "bootstrap.json",
+            "bin/inkscape-mcp",
+            "bin/inkscape-mcp-launcher",
+        ]
+        .iter()
+        .any(|p| present(&root.join(p)))
+    {
+        return Err("installation root contains unrecognized files; select another root or recover it first".into());
+    }
+    let mut settings = if let Some(source) = &request.legacy_source {
+        ancestor(source)?;
+        if existing.is_some() {
+            let installed: Settings = super::storage::json(&root.join("settings.json"))?;
+            if installed.legacy_skill_owner != *source {
+                return Err("existing installation belongs to another migration source; preserve it or choose another root".into());
+            }
+        }
+        import_settings(source)?.1
+    } else if existing.is_some() {
+        super::storage::json(&root.join("settings.json"))?
+    } else {
+        Settings {
+            format: 1,
+            legacy_skill_owner: root.into(),
+            environment: BTreeMap::from([
+                (
+                    "INKSCAPE_MCP_WORKSPACE_ROOTS".into(),
+                    request
+                        .workspace
+                        .to_str()
+                        .ok_or("invalid workspace")?
+                        .into(),
+                ),
+                (
+                    "PATH".into(),
+                    format!(
+                        "{}:/usr/bin:/bin",
+                        request.inkscape.parent().unwrap().display()
+                    ),
+                ),
+                ("INKSCAPE_MCP_LIVE_ENABLED".into(), "true".into()),
+                ("INKSCAPE_MCP_ENGINE_MODE".into(), "per_call".into()),
+                ("SENTRY_TRACES_SAMPLE_RATE".into(), "0".into()),
+            ]),
+            skills: Vec::new(),
+        }
+    };
+    settings.validate()?;
+    // Repair and legacy migration import saved paths too. An explicit picker
+    // change overrides only that field, using the same rules as Save settings.
+    let editing_paths = request.workspace_changed || request.inkscape_changed;
+    let previous_settings = (request.configure_only || editing_paths).then(|| settings.clone());
+    if editing_paths {
+        configure_profile(&mut settings, &request)?;
+    }
+    if !request.configure_only {
+        repair_missing_engine(&mut settings, &request.inkscape)?;
+    }
+    let retained = if request.configure_only || editing_paths {
+        let inkscape = validate_configured_profile(root, &settings)?;
+        if request.inkscape_changed && inkscape != request.inkscape {
+            return Err("The selected Inkscape executable is unavailable.".into());
+        }
+        baseline.map(|baseline| ConfigurationReview { baseline, inkscape })
+    } else {
+        None
+    };
+    let workspace_changed = previous_settings.as_ref().is_some_and(|previous| {
+        previous.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"]
+            != settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"]
+    });
+    let inkscape_changed = previous_settings
+        .as_ref()
+        .is_some_and(|previous| previous.environment["PATH"] != settings.environment["PATH"]);
+    if std::env::split_paths(std::ffi::OsStr::new(
+        &settings.environment["INKSCAPE_MCP_WORKSPACE_ROOTS"],
+    ))
+    .any(|workspace| root.starts_with(&workspace) || workspace.starts_with(root))
+    {
+        return Err("installation overlaps the saved drawing workspace".into());
+    }
+    if let Some(old) = &mut existing {
+        if !request.configure_only && transaction::recover(root, &settings)? {
+            *old = selector(root)?;
+        }
+        validate_pair(root, &old.current)?;
+    }
+    let selected = if let Some(retained) = &retained {
+        let selected = existing.ok_or("Configure requires an existing installation")?;
+        if installation_report(root, &selected)["bootstrap_damaged"] == true {
+            return Err("The installed launcher needs repair before configuring clients.".into());
+        }
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        let actor = FileIdentity::of(&read(&current, 128 * 1024 * 1024)?);
+        verify_launcher(
+            &current,
+            &actor,
+            &root.join("bin/inkscape-mcp-launcher"),
+            &retained.baseline.launcher,
+        )?;
+        selected
+    } else {
+        prepare_bundled(root, &mut request, existing)?
+    };
     super::progress::stage("probe", "Checking the installed MCP connection…");
-    doctor(root, &selected.current, &settings)?;
-    probe(root, &selected.current, &settings)?;
+    if request.configure_only {
+        // A newer runtime may have been installed by another signed helper.
+        // Probe verifies its signer and records this helper before doctor runs.
+        probe(root, &selected.current, &settings)?;
+        doctor(root, &selected.current, &settings)?;
+    } else {
+        doctor(root, &selected.current, &settings)?;
+        probe(root, &selected.current, &settings)?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let base = root.join("backups").join(&id);
     mkdir(&base)?;
@@ -685,43 +1097,11 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
     let mut skills = BTreeMap::new();
     let mut missing_sources = Vec::new();
     let mut recovery_actions = Vec::new();
+    let mut registrations = Vec::new();
     let launcher = root.join("bin/inkscape-mcp-launcher");
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    // Always our bundled executable, never the discovered legacy launcher.
-    let bytes = read(&current, 128 * 1024 * 1024)?;
-    let runtime_launcher = crate::runtime_layout::binary(
-        &crate::runtime_layout::library(&runtime_path(root, &selected.current)?),
-        "inkscape-mcp-launcher",
-    );
-    if FileIdentity::of(&bytes) != FileIdentity::of(&read(&runtime_launcher, 128 * 1024 * 1024)?) {
-        // An explicit bootstrap upgrade may retain an older immutable signed runtime.
-        // Ad-hoc checkpoints require byte identity; independent bootstrap code must
-        // have the same verified Developer ID team as the compatible runtime.
-        let actor_team =
-            crate::client_management::signature_team(&current).map_err(|e| e.to_string())?;
-        let runtime_team = crate::client_management::signature_team(&runtime_launcher)
-            .map_err(|e| e.to_string())?;
-        if actor_team.is_none() || actor_team != runtime_team {
-            return Err("bundled installer differs from the verified runtime launcher and has no matching Developer ID team".into());
-        }
+    if !request.configure_only {
+        prepare_bootstrap(root, &base, &mut changes, &selected)?;
     }
-    add(root, &base, &mut changes, launcher.clone(), &bytes, true)?;
-    add(
-        root,
-        &base,
-        &mut changes,
-        root.join("bin/inkscape-mcp"),
-        &bytes,
-        true,
-    )?;
-    add(
-        root,
-        &base,
-        &mut changes,
-        root.join("bootstrap.json"),
-        &serde_json::to_vec_pretty(&bootstrap_identity(&bytes)).map_err(|e| e.to_string())?,
-        false,
-    )?;
     for crate::client_management::InstallationBinding {
         name,
         config,
@@ -749,10 +1129,11 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         observations.insert(config.clone(), config_before);
         let assessment = super::ownership::assess(root, entry.as_ref(), &skill);
         let stale = assessment.status == "stale";
+        let keep_registration = request.keep_registration(&name, assessment.status)?;
         // Codex app and CLI share this profile. Registration is a preserving
         // config edit, so it does not require discovering or executing either
         // client (Finder launches commonly have no CLI on PATH).
-        if name != "codex" && !client_available(&name) {
+        if !keep_registration && name != "codex" && !client_available(&name) {
             return Err(format!(
                 "{name} client is missing; install it before connecting"
             ));
@@ -773,9 +1154,13 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
             missing_sources.push(assessment.source.clone().unwrap());
             recovery_actions.push(json!({"client":name,"config":config,"skill":skill,"previous_source":assessment.source,"action":"Back up the full configuration, replace the confirmed stale registration and transfer the managed skill using its preserved baseline."}));
         }
-        let after = crate::client_management::installation_registration(&name, &before, &launcher)
-            .map_err(|e| e.to_string())?;
-        add(root, &base, &mut changes, config, after.as_bytes(), false)?;
+        if !keep_registration {
+            let after =
+                crate::client_management::installation_registration(&name, &before, &launcher)
+                    .map_err(|e| e.to_string())?;
+            add(root, &base, &mut changes, config, after.as_bytes(), false)?;
+            registrations.push(name);
+        }
         let owned = stale || skill_owned(root, &skill, &settings)?;
         if owned || !present(&skill) {
             let skill_before = if present(&skill) {
@@ -785,28 +1170,39 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
             };
             skills.insert(skill.clone(), skill_before);
         }
+        // Configuring an existing connection can add a missing skill. It does
+        // not refresh existing guidance or adopt a different skill owner.
+        if keep_registration && (!request.install_skills || present(&skill)) {
+            if request.install_skills && !owned {
+                skipped_skills.push(skill);
+            }
+            continue;
+        }
         if present(&skill) && !owned {
             settings.skills.retain(|p| p != &skill);
             skipped_skills.push(skill);
         } else if owned {
+            // Two already-connected clients may both leave the change list empty.
+            // Their personal files and merge stages must still stay separate.
+            let skill_index = skills.len() - 1;
             copy_tree(
                 &skill,
-                &base.join(format!("skill-original-{}", changes.len())),
+                &base.join(format!("skill-original-{skill_index}")),
                 16 * 1024 * 1024,
             )?;
             let mut merge_settings = settings.clone();
             if stale {
                 merge_settings.legacy_skill_owner = assessment.source.unwrap();
             }
-            let merged = transaction::prepare_skill(
+            transaction::prepare_skill(
                 root,
                 &base,
-                changes.len(),
+                skill_index,
                 &skill,
                 &selected.current,
                 &merge_settings,
             )?;
-            let staged = base.join(format!("new-{}", changes.len()));
+            let staged = base.join(format!("new-{skill_index}"));
             for file in [
                 "SKILL.md",
                 "agents/openai.yaml",
@@ -823,7 +1219,6 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
                     false,
                 )?;
             }
-            let _ = merged;
             if !settings.skills.contains(&skill) {
                 settings.skills.push(skill);
             }
@@ -860,44 +1255,58 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         }
     }
     settings.validate()?;
-    let record = root.join("backups/legacy-configuration/clients.json");
-    let mut recorded: Vec<String> = if present(&record) {
-        super::storage::json(&record)?
-    } else {
-        Vec::new()
-    };
-    for name in &request.clients {
-        if !recorded.contains(name) {
-            recorded.push(name.clone());
+    if !request.configure_only
+        || previous_settings.as_ref().is_none_or(|previous| {
+            previous.environment != settings.environment || previous.skills != settings.skills
+        })
+    {
+        add(
+            root,
+            &base,
+            &mut changes,
+            root.join("settings.json"),
+            &serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
+            false,
+        )?;
+    }
+    if !registrations.is_empty() {
+        let record = root.join("backups/legacy-configuration/clients.json");
+        let mut recorded: Vec<String> = if present(&record) {
+            super::storage::json(&record)?
+        } else {
+            Vec::new()
+        };
+        let count = recorded.len();
+        for name in &request.clients {
+            if registrations.contains(name) && !recorded.contains(name) {
+                recorded.push(name.clone());
+            }
+        }
+        if !request.configure_only || recorded.len() != count {
+            add(
+                root,
+                &base,
+                &mut changes,
+                record,
+                &serde_json::to_vec(&recorded).unwrap(),
+                false,
+            )?;
         }
     }
-    add(
-        root,
-        &base,
-        &mut changes,
-        root.join("settings.json"),
-        &serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
-        false,
-    )?;
-    add(
-        root,
-        &base,
-        &mut changes,
-        record,
-        &serde_json::to_vec(&recorded).unwrap(),
-        false,
-    )?;
-    // Selection is the last publication boundary; client bindings may point here while
-    // the journal exists, so launcher startup recovers before serving MCP.
-    add(
-        root,
-        &base,
-        &mut changes,
-        root.join("active.json"),
-        &serde_json::to_vec_pretty(&selected).unwrap(),
-        false,
-    )?;
+    if !request.configure_only && (!installed || selector(root)? != selected) {
+        // Selection is the last publication boundary; client bindings may point here while
+        // the journal exists, so launcher startup recovers before serving MCP.
+        add(
+            root,
+            &base,
+            &mut changes,
+            root.join("active.json"),
+            &serde_json::to_vec_pretty(&selected).unwrap(),
+            false,
+        )?;
+    }
     let plan = Prepared {
+        retained,
         format: 1,
         id: id.clone(),
         changes,
@@ -906,11 +1315,16 @@ pub fn prepare(root: &Path, mut request: Request) -> Result<Value> {
         skills,
         missing_sources,
     };
-    verify_observations(&plan)?;
+    verify_observations(root, &plan)?;
     write_json(&root.join("installation-prepared.json"), &plan)?;
-    Ok(
-        json!({"state":"prepared","skipped_skills":skipped_skills,"recovery_actions":recovery_actions,"backup":base,"preparation_id":id,"changes":plan.changes.iter().map(|c|&c.destination).collect::<Vec<_>>(),"installed":installation_report(root, &plan.selector)}),
-    )
+    Ok(json!({
+        "state": "prepared", "configure_only": request.configure_only,
+        "workspace_changed": workspace_changed, "inkscape_changed": inkscape_changed,
+        "skipped_skills": skipped_skills, "recovery_actions": recovery_actions,
+        "backup": base, "preparation_id": id,
+        "changes": plan.changes.iter().map(|c| &c.destination).collect::<Vec<_>>(),
+        "installed": installation_report(root, &plan.selector)
+    }))
 }
 pub(super) fn apply_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     mkdir(path.parent().ok_or("missing destination parent")?)?;
@@ -937,14 +1351,17 @@ fn recover_locked(root: &Path) -> Result<bool> {
     let (plan, base) = loaded(root, "installation-journal.json")?;
     // Preflight all locations: do not erase changes made after an interruption.
     for c in &plan.changes {
-        let actual = optional(&c.destination)?;
-        if actual != c.before && actual != Some(c.after.clone()) {
+        if c.state(root)? == ChangeState::Conflict {
             return Err("installation destination changed after interruption; preserved for manual recovery".into());
         }
     }
     for (i, c) in plan.changes.iter().enumerate().rev() {
-        if optional(&c.destination)? == c.before {
-            continue;
+        match c.state(root)? {
+            ChangeState::Before => continue,
+            ChangeState::Published => {}
+            ChangeState::Conflict => {
+                return Err("installation destination changed during recovery".into());
+            }
         }
         if let Some(id) = &c.before {
             apply_file(
@@ -978,23 +1395,65 @@ pub fn recover_before_launch(root: &Path) -> Result<bool> {
     let changed = super::manager_app::recover_online(root)?;
     Ok(recover_locked(root)? || changed)
 }
+// Compensating an interrupted write restores its exact preimage. An explicit
+// rollback must never deliberately put back a known-broken entry point.
+fn check_rollback_launchers(root: &Path, plan: &Prepared, base: &Path) -> Result<()> {
+    let refused = "Rollback would undo a launcher repair. Keep this installation and select the earlier component release with --release.";
+    let previous = |name: &str| {
+        let path = root.join(name);
+        plan.changes
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.destination == path)
+    };
+    let identity = match previous("bootstrap.json") {
+        Some((_, change)) if change.before.is_none() => None,
+        Some((index, _)) => Some(base.join(format!("before-{index}"))),
+        None => present(&root.join("bootstrap.json")).then(|| root.join("bootstrap.json")),
+    };
+    let mut expected = identity
+        .map(|path| super::storage::json::<BootstrapIdentity>(&path))
+        .transpose()
+        .map_err(|_| refused)?
+        .map(|saved| saved.executable);
+    for name in BOOTSTRAP_BINARIES {
+        let path = root.join(name);
+        let (file, mode) = match previous(name) {
+            Some((_, change)) => (change.before.clone(), change.mode),
+            None => (optional(&path)?, file_mode(&path)?),
+        };
+        let file = file.ok_or(refused)?;
+        if mode & 0o100 == 0 || expected.as_ref().is_some_and(|id| *id != file) {
+            return Err(refused.into());
+        }
+        expected = Some(file);
+    }
+    Ok(())
+}
+
 /// Restore the last wizard upgrade only while all changed destinations still match.
 /// Later client/skill edits are preserved and require manual reconciliation.
 pub fn rollback_if_selected(root: &Path) -> Result<Option<Value>> {
     if !present(&root.join("installation-last.json")) {
         return Ok(None);
     }
-    let (plan, _) = loaded(root, "installation-last.json")?;
-    if selector(root)? != plan.selector || plan.selector.previous.is_none() {
+    let (plan, base) = loaded(root, "installation-last.json")?;
+    // Older repairs may have recorded a plan containing only permissions or
+    // preferences. Applying it would undo the repair and keep the same pair.
+    if !plan.changes_selection(root)
+        || selector(root)? != plan.selector
+        || plan.selector.previous.is_none()
+    {
         return Ok(None);
     }
     for change in &plan.changes {
-        if optional(&change.destination)? != Some(change.after.clone()) {
+        if change.state(root)? != ChangeState::Published {
             return Err(
                 "installation changed since wizard upgrade; rollback preserves later edits".into(),
             );
         }
     }
+    check_rollback_launchers(root, &plan, &base)?;
     super::progress::stage(
         "activate",
         "Updating client configuration, skills and installation settings…",
@@ -1007,6 +1466,38 @@ pub fn rollback_if_selected(root: &Path) -> Result<Option<Value>> {
     result["skill_reload_required"] = json!(true);
     Ok(Some(result))
 }
+fn write_activation_journal(root: &Path, plan: &Prepared) -> Result<()> {
+    let path = root.join("installation-journal.json");
+    if plan.retained.is_none() {
+        return write_json(&path, plan);
+    }
+    // A configuration change keeps the installed launcher. Older launchers
+    // reject extra fields, including the newer review-only observations.
+    #[derive(Serialize)]
+    struct Recovery<'a> {
+        format: u32,
+        id: &'a str,
+        changes: &'a [Change],
+        selector: &'a Selector,
+    }
+    write_json(
+        &path,
+        &Recovery {
+            format: plan.format,
+            id: &plan.id,
+            changes: &plan.changes,
+            selector: &plan.selector,
+        },
+    )
+}
+
+fn skill_files_changed(plan: &Prepared) -> bool {
+    plan.changes.iter().any(|change| {
+        plan.skills
+            .keys()
+            .any(|skill| change.destination.starts_with(skill))
+    })
+}
 pub fn activate(root: &Path, id: &str) -> Result<Value> {
     let _lock = Lock::acquire(root)?;
     recover_locked(root)?;
@@ -1014,9 +1505,9 @@ pub fn activate(root: &Path, id: &str) -> Result<Value> {
     if plan.id != id {
         return Err("prepared installation identity differs; prepare again".into());
     }
-    verify_observations(&plan)?;
+    verify_observations(root, &plan)?;
     for c in &plan.changes {
-        if optional(&c.destination)? != c.before {
+        if c.state(root)? != ChangeState::Before {
             return Err("installation changed after preparation; prepare again".into());
         }
     }
@@ -1031,10 +1522,18 @@ pub fn activate(root: &Path, id: &str) -> Result<Value> {
     } else {
         super::storage::json(&root.join("settings.json"))?
     };
+    if let Some(review) = &plan.retained
+        && validate_configured_profile(root, &settings)? != review.inkscape
+    {
+        return Err("Inkscape changed after review; prepare again".into());
+    }
     super::progress::stage("probe", "Rechecking the prepared MCP connection…");
     doctor(root, &plan.selector.current, &settings)?;
     probe(root, &plan.selector.current, &settings)?;
-    verify_observations(&plan)?;
+    verify_observations(root, &plan)?;
+    if !plan.changes_selection(root) && selector(root)? != plan.selector {
+        return Err("installation changed after preparation; prepare again".into());
+    }
     if plan.changes.is_empty() {
         let mut result = installation_report(root, &plan.selector);
         result["changed"] = json!(false);
@@ -1043,10 +1542,11 @@ pub fn activate(root: &Path, id: &str) -> Result<Value> {
         result["skill_reload_required"] = json!(false);
         return Ok(result);
     }
-    write_json(&root.join("installation-journal.json"), &plan)?;
+    let configure_only = plan.retained.is_some();
+    write_activation_journal(root, &plan)?;
     let result = (|| {
         for (i, c) in plan.changes.iter().enumerate() {
-            if optional(&c.destination)? != c.before {
+            if c.state(root)? != ChangeState::Before {
                 return Err(
                     "installation destination changed during activation; recovery required".into(),
                 );
@@ -1054,10 +1554,12 @@ pub fn activate(root: &Path, id: &str) -> Result<Value> {
             apply_file(
                 &c.destination,
                 &read(&base.join(format!("after-{i}")), c.after.bytes)?,
-                c.mode,
+                c.published_mode(root),
             )?;
         }
-        write_json(&root.join("installation-last.json"), &plan)?;
+        if plan.changes_selection(root) {
+            write_json(&root.join("installation-last.json"), &plan)?;
+        }
         fs::remove_file(root.join("installation-journal.json")).map_err(|e| e.to_string())?;
         sync_dir(root)?;
         super::progress::stage(
@@ -1068,7 +1570,7 @@ pub fn activate(root: &Path, id: &str) -> Result<Value> {
         result["changed"] = json!(!plan.changes.is_empty());
         result["state"] = json!("completed");
         result["client_reconnect_required"] = json!(true);
-        result["skill_reload_required"] = json!(true);
+        result["skill_reload_required"] = json!(!configure_only || skill_files_changed(&plan));
         Ok(result)
     })();
     if result.is_err() {
@@ -1095,15 +1597,15 @@ mod tests {
             .insert(skill.clone(), inventory(&skill, 16 * 1024 * 1024).unwrap());
         let source = root.join("removed-source");
         plan.missing_sources.push(source.clone());
-        verify_observations(&plan).unwrap();
+        verify_observations(&root, &plan).unwrap();
         write(&config, b"later private fixture").unwrap();
-        assert!(verify_observations(&plan).is_err());
+        assert!(verify_observations(&root, &plan).is_err());
         write(&config, b"private fixture").unwrap();
         write(&skill.join("extra"), b"later user").unwrap();
-        assert!(verify_observations(&plan).is_err());
+        assert!(verify_observations(&root, &plan).is_err());
         write(&skill.join("extra"), b"user").unwrap();
         mkdir(&source).unwrap();
-        assert!(verify_observations(&plan).is_err());
+        assert!(verify_observations(&root, &plan).is_err());
     }
     #[test]
     fn recovery_checks_only_the_target_clients_configuration() {
@@ -1274,6 +1776,7 @@ mod tests {
             id: "checkpoint".into(),
             changes,
             selector,
+            retained: None,
             observations: BTreeMap::new(),
             skills: BTreeMap::new(),
             missing_sources: Vec::new(),
@@ -1315,7 +1818,7 @@ mod tests {
         mkdir(&root.join("bin")).unwrap();
         let bytes = b"synthetic launcher presence; never execute";
         for name in ["inkscape-mcp", "inkscape-mcp-launcher"] {
-            write(&root.join("bin").join(name), bytes).unwrap();
+            apply_file(&root.join("bin").join(name), bytes, 0o700).unwrap();
         }
         let old = installation_report(&root, &plan.selector);
         assert!(old["launcher_build"].is_null());
@@ -1323,11 +1826,77 @@ mod tests {
         write_json(&root.join("bootstrap.json"), &bootstrap_identity(bytes)).unwrap();
         let verified = installation_report(&root, &plan.selector);
         assert_eq!(verified["launcher_build"], env!("INKSCAPE_MCP_BUILD_ID"));
-        write(&root.join("bin/inkscape-mcp"), b"changed launcher").unwrap();
+        apply_file(&root.join("bin/inkscape-mcp"), b"changed launcher", 0o700).unwrap();
         let damaged = installation_report(&root, &plan.selector);
         assert_eq!(damaged["bootstrap_damaged"], true);
         assert!(damaged["launcher_build"].is_null());
     }
+    #[test]
+    fn launcher_permission_repair_distinguishes_identical_bytes_and_recovers_original_mode() {
+        for damaged in BOOTSTRAP_BINARIES {
+            let (_temp, root, mut plan, base) = journal();
+            let bytes = b"synthetic launcher; never execute";
+            for name in BOOTSTRAP_BINARIES {
+                let mode = if name == damaged { 0o640 } else { 0o700 };
+                apply_file(&root.join(name), bytes, mode).unwrap();
+            }
+            // Legacy installs have no saved identity. Both discovery paths must
+            // report the same problem without executing either file.
+            assert_eq!(
+                installation_report(&root, &plan.selector)["bootstrap_damaged"],
+                true
+            );
+            write_json(&root.join("bootstrap.json"), &bootstrap_identity(bytes)).unwrap();
+            let report = installation_report(&root, &plan.selector);
+            assert_eq!(report["bootstrap_damaged"], true);
+            assert!(report["launcher_build"].is_null());
+            assert!(retained_installation(&root).is_err());
+
+            plan.changes.clear();
+            let path = root.join(damaged);
+            add(&root, &base, &mut plan.changes, path.clone(), bytes, true).unwrap();
+            assert!(
+                plan.changes.is_empty(),
+                "online Manager keeps its own policy"
+            );
+            stage_bootstrap(&root, &base, &mut plan.changes, bytes).unwrap();
+            assert_eq!(plan.changes.len(), 1);
+            let change = &plan.changes[0];
+            assert_eq!(change.destination, path);
+            assert_eq!(change.before.as_ref(), Some(&change.after));
+            assert_eq!(change.state(&root).unwrap(), ChangeState::Before);
+            assert_eq!(file_mode(&path).unwrap(), 0o640);
+
+            write_activation_journal(&root, &plan).unwrap();
+            apply_file(&path, bytes, change.published_mode(&root)).unwrap();
+            assert_eq!(file_mode(&path).unwrap(), 0o740);
+            assert_eq!(change.state(&root).unwrap(), ChangeState::Published);
+            assert_eq!(
+                installation_report(&root, &plan.selector)["launcher_build"],
+                env!("INKSCAPE_MCP_BUILD_ID")
+            );
+            assert!(
+                check_rollback_launchers(&root, &plan, &base)
+                    .unwrap_err()
+                    .contains("undo a launcher repair")
+            );
+            assert_eq!(file_mode(&path).unwrap(), 0o740);
+            let mut healthy = Vec::new();
+            stage_bootstrap(&root, &base, &mut healthy, bytes).unwrap();
+            assert!(healthy.is_empty());
+
+            // Preserve a third-party permissions edit instead of rolling over it.
+            apply_file(&path, bytes, 0o700).unwrap();
+            assert!(recover_locked(&root).is_err());
+            assert_eq!(file_mode(&path).unwrap(), 0o700);
+            apply_file(&path, bytes, change.published_mode(&root)).unwrap();
+            assert!(recover_locked(&root).unwrap());
+            assert_eq!(file_mode(&path).unwrap(), 0o640);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!recover_locked(&root).unwrap());
+        }
+    }
+
     #[test]
     fn every_publication_boundary_recovers_idempotently() {
         for boundary in 0..=2 {
@@ -1336,9 +1905,10 @@ mod tests {
                 apply_file(
                     &c.destination,
                     &read(&base.join(format!("after-{i}")), c.after.bytes).unwrap(),
-                    c.mode,
+                    c.published_mode(&root),
                 )
                 .unwrap();
+                assert_eq!(file_mode(&c.destination).unwrap(), 0o600);
             }
             assert!(recover(&root).unwrap()["changed"].as_bool().unwrap());
             assert!(!recover(&root).unwrap()["changed"].as_bool().unwrap());
@@ -1379,6 +1949,205 @@ mod tests {
             assert!(root.join("installation-journal.json").exists());
         }
     }
+    #[test]
+    fn changed_installation_presence_stops_before_staging_even_for_legacy_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("installation");
+        let input = base.join("input");
+        mkdir(&input).unwrap();
+        apply_file(&input.join("inkscape"), b"never executed", 0o700).unwrap();
+        let active = root.join("active.json");
+        for expected in [true, false] {
+            if !expected {
+                write(&active, b"intervening installation").unwrap();
+            }
+            let request: Request = serde_json::from_value(json!({
+                "package":input, "instructions":input,
+                "workspace":input, "inkscape":input.join("inkscape"),
+                "clients":["codex"], "channel":"stable",
+                "expect_installed":expected, "legacy_source":input,
+            }))
+            .unwrap();
+            assert!(
+                prepare(&root, request)
+                    .unwrap_err()
+                    .contains("changed since inspection")
+            );
+            assert!(!root.join("staging").exists());
+            assert!(!root.join("installation-prepared.json").exists());
+        }
+        assert_eq!(fs::read(active).unwrap(), b"intervening installation");
+    }
+
+    #[test]
+    fn reload_only_when_a_skill_file_changes_in_configuration_mode() {
+        let (_temp, root, mut plan, _) = journal();
+        let skill = root.join("missing-skill");
+        plan.skills.insert(skill.clone(), BTreeMap::new());
+        assert!(!skill_files_changed(&plan));
+        plan.changes[0].destination = skill.join("SKILL.md");
+        assert!(skill_files_changed(&plan));
+    }
+
+    #[test]
+    fn configuration_preserves_a_disconnect_since_inspection() {
+        let request: Request = serde_json::from_value(json!({
+            "package":"/package", "instructions":"/instructions",
+            "workspace":"/workspace", "inkscape":"/inkscape",
+            "clients":["codex", "claude"], "channel":"stable",
+            "configure_only":true, "expected_connected":["codex"]
+        }))
+        .unwrap();
+        assert!(request.keep_registration("codex", "selected").unwrap());
+        for status in ["unconfigured", "existing", "stale", "uncertain"] {
+            assert!(request.keep_registration("codex", status).is_err());
+        }
+        assert!(!request.keep_registration("claude", "unconfigured").unwrap());
+    }
+
+    #[test]
+    fn configuration_requires_an_installation_and_explicit_path_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("installation");
+        let old = base.join("old");
+        let new = base.join("new");
+        let extra = base.join("other");
+        for path in [&old, &new, &extra] {
+            mkdir(path).unwrap();
+            apply_file(&path.join("inkscape"), b"never executed", 0o700).unwrap();
+        }
+        let mut request: Request = serde_json::from_value(json!({
+            "package":base.join("absent"), "instructions":base.join("absent"),
+            "workspace":new, "inkscape":new.join("inkscape"),
+            "clients":["codex"], "channel":"stable"
+        }))
+        .unwrap();
+        assert_eq!(request.expect_installed, None);
+        assert!(request.expected_connected.is_empty());
+        assert!(!request.configure_only && !request.workspace_changed && !request.inkscape_changed);
+        request.configure_only = true;
+        assert!(
+            prepare(&root, request)
+                .unwrap_err()
+                .contains("existing installation")
+        );
+        assert!(!root.exists());
+
+        let mut request: Request = serde_json::from_value(json!({
+            "package":base.join("absent"), "instructions":base.join("absent"),
+            "workspace":new, "inkscape":new.join("inkscape"),
+            "configure_only":true, "clients":["codex"], "channel":"stable"
+        }))
+        .unwrap();
+        let mut settings = Settings {
+            format: FORMAT,
+            legacy_skill_owner: root.clone(),
+            environment: BTreeMap::from([
+                ("PATH".into(), format!("{}:/usr/bin:/bin", old.display())),
+                (
+                    "INKSCAPE_MCP_WORKSPACE_ROOTS".into(),
+                    format!("{}:{}", old.display(), extra.display()),
+                ),
+                ("INKSCAPE_MCP_LIVE_ENABLED".into(), "false".into()),
+                ("INKSCAPE_MCP_ENGINE_MODE".into(), "shell".into()),
+                ("SENTRY_ENVIRONMENT".into(), "kept".into()),
+            ]),
+            skills: vec![],
+        };
+        let mut expected = settings.environment.clone();
+        configure_profile(&mut settings, &request).unwrap();
+        assert_eq!(settings.environment, expected);
+        request.workspace_changed = true;
+        configure_profile(&mut settings, &request).unwrap();
+        expected.insert(
+            "INKSCAPE_MCP_WORKSPACE_ROOTS".into(),
+            format!("{}:{}", new.display(), extra.display()),
+        );
+        assert_eq!(settings.environment, expected);
+        request.workspace_changed = false;
+        request.workspace = old.clone();
+        request.inkscape_changed = true;
+        configure_profile(&mut settings, &request).unwrap();
+        configure_profile(&mut settings, &request).unwrap();
+        expected.insert(
+            "PATH".into(),
+            format!("{}:{}:/usr/bin:/bin", new.display(), old.display()),
+        );
+        assert_eq!(settings.environment, expected);
+        assert_eq!(
+            validate_configured_profile(&root, &settings).unwrap(),
+            new.join("inkscape")
+        );
+        request.workspace_changed = true;
+        request.workspace = base.join("two:roots");
+        assert!(configure_profile(&mut settings, &request).is_err());
+        request.workspace = base.join("linked");
+        std::os::unix::fs::symlink(&old, &request.workspace).unwrap();
+        configure_profile(&mut settings, &request).unwrap();
+        assert!(validate_configured_profile(&root, &settings).is_err());
+    }
+
+    #[test]
+    fn configuration_checks_unchanged_components_and_keeps_legacy_journals_readable() {
+        let (_temp, root, mut plan, _) = journal();
+        fs::remove_file(root.join("installation-journal.json")).unwrap();
+        write_json(&root.join("active.json"), &plan.selector).unwrap();
+        for name in ["bin/inkscape-mcp", "bin/inkscape-mcp-launcher"] {
+            apply_file(&root.join(name), b"never executed", 0o700).unwrap();
+        }
+        plan.retained = Some(ConfigurationReview {
+            baseline: retained_installation(&root).unwrap(),
+            inkscape: root.parent().unwrap().join("inkscape"),
+        });
+        // Even a prepared plan cannot publish a selector in this mode.
+        assert!(verify_observations(&root, &plan).is_err());
+        plan.changes.pop();
+        verify_observations(&root, &plan).unwrap();
+        for name in [
+            "active.json",
+            "settings.json",
+            "bin/inkscape-mcp",
+            "bin/inkscape-mcp-launcher",
+        ] {
+            let path = root.join(name);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, b"edited").unwrap();
+            assert!(verify_observations(&root, &plan).is_err(), "{name}");
+            fs::write(&path, original).unwrap();
+        }
+        for name in ["bootstrap.json", "transaction.json", "manager-journal.json"] {
+            let path = root.join(name);
+            write(&path, b"new").unwrap();
+            assert!(verify_observations(&root, &plan).is_err(), "{name}");
+            fs::remove_file(path).unwrap();
+        }
+        verify_observations(&root, &plan).unwrap();
+        plan.observations.insert(root.join("config"), None);
+        plan.skills
+            .insert(root.join("missing-skill"), BTreeMap::new());
+        plan.missing_sources.push(root.join("missing-source"));
+        write_activation_journal(&root, &plan).unwrap();
+        let journal: Value =
+            super::super::storage::json(&root.join("installation-journal.json")).unwrap();
+        assert_eq!(
+            journal,
+            json!({
+                "format": plan.format, "id": plan.id,
+                "changes": plan.changes, "selector": plan.selector
+            })
+        );
+        apply_file(&root.join("settings.json"), b"new settings", 0o600).unwrap();
+        assert!(recover_locked(&root).unwrap());
+        assert!(!recover_locked(&root).unwrap());
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old settings"
+        );
+        assert_eq!(selector(&root).unwrap(), plan.selector);
+    }
+
     #[test]
     fn path_overlap_and_unknown_request_fields_refuse() {
         assert!(serde_json::from_value::<Request>(json!({"shell":"anything"})).is_err());

@@ -845,6 +845,7 @@ fn disconnected_client_is_removed_from_legacy_records() {
 
 #[test]
 fn launcher_version_reports_verified_installed_bytes_instead_of_the_actor() {
+    use std::os::unix::fs::PermissionsExt;
     let f = fixture();
     mkdir(&f.root.join("bin")).unwrap();
     let bytes = b"older installed launcher; must never execute";
@@ -865,10 +866,20 @@ fn launcher_version_reports_verified_installed_bytes_instead_of_the_actor() {
         assert!(output.status.success());
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    // A matching hash alone cannot make an entry point launchable.
+    assert_eq!(version()["bootstrap_damaged"], true);
+    let entry = f.root.join("bin/inkscape-mcp");
+    for path in [&entry, &f.root.join("bin/inkscape-mcp-launcher")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let verified = version();
     assert_eq!(verified["launcher_build"], "older-bootstrap");
     assert_ne!(verified["installer_build"], verified["launcher_build"]);
-    write(&f.root.join("bin/inkscape-mcp"), b"changed launcher").unwrap();
+    fs::write(&entry, b"changed launcher").unwrap();
+    assert_ne!(
+        fs::metadata(&entry).unwrap().permissions().mode() & 0o100,
+        0
+    );
     let damaged = version();
     assert!(damaged["launcher_build"].is_null());
     assert_eq!(damaged["bootstrap_damaged"], true);

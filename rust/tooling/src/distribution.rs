@@ -514,7 +514,7 @@ pub fn run(args: &Args) -> Result<()> {
     let reference = args.values.get("--runtime-reference").map(PathBuf::from);
     let candidate_metadata = json(&runtime_layout::library(&source).join("package.json"))?;
     let mut reference_evidence = Value::Null;
-    let (metadata, runtime_notary) = if let Some(reference) = &reference {
+    let (metadata, runtime_notary, runtime_distribution) = if let Some(reference) = &reference {
         ensure(
             signing.team.is_some(),
             "immutable signed runtime reuse requires Developer ID preparation",
@@ -588,6 +588,7 @@ pub fn run(args: &Args) -> Result<()> {
         (
             metadata,
             reference_evidence["notarization"]["runtime"].clone(),
+            release.runtime.distribution_tag,
         )
     } else {
         fs::create_dir(&runtime)?;
@@ -711,7 +712,7 @@ pub fn run(args: &Args) -> Result<()> {
             notarize(&runtime.join(RUNTIME_APP), &out, "runtime", &signing, false)?;
         let files = inkscape_mcp_rust::update::storage::inventory(&runtime, 1024 * 1024 * 1024)?;
         write_json(&runtime.join("FILES.json"), &serde_json::to_value(files)?)?;
-        (metadata, runtime_notary)
+        (metadata, runtime_notary, tag.to_owned())
     };
     let library = runtime_layout::library(&runtime);
     let app = out.join("Inkscape MCP Manager.app");
@@ -748,7 +749,7 @@ pub fn run(args: &Args) -> Result<()> {
     let info = fs::read_to_string(app.join("Contents/Info.plist"))?;
     write_json(
         &app.join("Contents/Resources/offline-components.json"),
-        &json!({"runtime_build":metadata["build_info"]["build_id"],"distribution":tag}),
+        &json!({"runtime_build":metadata["build_info"]["build_id"],"distribution":tag,"runtime_distribution":runtime_distribution}),
     )?;
     fs::write(app.join("Contents/Info.plist"), info.replace("</dict></plist>",&format!("<key>InkscapeMCPChannel</key><string>{channel}</string><key>InkscapeMCPDistribution</key><string>{tag}</string></dict></plist>")))?;
     sign(&app.join("Contents/MacOS/inkscape-mcp-manager"), &signing)?;

@@ -489,6 +489,144 @@ fn legacy_acceptance(
     )?;
     Ok(())
 }
+// Use the installed launcher as a new client would. Neither the offline bundle
+// nor changes to the saved rollback pair are needed for a workspace edit.
+fn settings_acceptance(
+    launcher: &Path,
+    home: &Path,
+    root: &Path,
+    output: &Path,
+    request: &Value,
+) -> Result<()> {
+    let workspace = output.join("changed drawings");
+    fs::create_dir(&workspace)?;
+    let settings = root.join("settings.json");
+    let mut profile = json(&settings)?;
+    let second = output.join("additional drawings");
+    profile["environment"]["INKSCAPE_MCP_WORKSPACE_ROOTS"] = json!(
+        std::env::join_paths([
+            Path::new(request["workspace"].as_str().ok_or("workspace missing")?),
+            &second
+        ])?
+        .to_str()
+        .ok_or("invalid roots")?
+    );
+    write_json(&settings, &profile)?;
+    let previous = fs::read(&settings)?;
+    let active = fs::read(root.join("active.json"))?;
+    let last_upgrade = fs::read(root.join("installation-last.json"))?;
+    let mut edit = request.clone();
+    edit["package"] = json!(output.join("absent-package"));
+    edit["instructions"] = json!(output.join("absent-instructions"));
+    edit["configure_only"] = json!(true);
+    edit["workspace"] = json!(workspace);
+    edit["workspace_changed"] = json!(true);
+    edit["expect_installed"] = json!(true);
+    edit["expected_connected"] = edit["clients"].clone();
+    // A saved connection remains configurable without its client CLI on PATH.
+    fs::rename(home.join("bin/claude"), home.join("bin/claude-unavailable"))?;
+    let config = home.join(".claude.json");
+    let mut original = fs::read(&config)?;
+    original.extend_from_slice(b"\n\n");
+    fs::write(&config, &original)?;
+    let call = |args: &[&str], request| invoke(launcher, home, root, args, request);
+    let plan = call(&["install-prepare"], Some(&edit))?;
+    ensure(
+        plan["configure_only"] == true
+            && plan["workspace_changed"] == true
+            && plan["changes"] == json!([settings])
+            && fs::read(&settings)? == previous,
+        "settings review changed files or proposed a reinstall",
+    )?;
+    let activate = |plan: &Value| {
+        call(
+            &[
+                "install-activate",
+                "--preparation",
+                plan["preparation_id"].as_str().unwrap(),
+            ],
+            None,
+        )
+    };
+    let result = activate(&plan)?;
+    ensure(
+        fs::read(&config)? == original && result["skill_reload_required"] == false,
+        "a workspace edit rewrote an existing registration or skill",
+    )?;
+    ensure(
+        result["changed"] == true
+            && result["client_reconnect_required"] == true
+            && fs::read(root.join("active.json"))? == active
+            && call(&["install-inspect"], None)?["workspace"] == json!(workspace),
+        "changing workspace replaced selected components or lost the folder",
+    )?;
+    let mut command = Command::new(root.join("bin/inkscape-mcp-launcher"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("PATH", "/usr/bin:/bin");
+    let mut wire = crate::wire::Wire::spawn(&mut command, &home.join("settings-mcp.stderr.log"))?;
+    wire.initialize()?;
+    let info = crate::wire::data(wire.call("get_workspace_info", json!({}))?)?;
+    ensure(
+        info["roots"][0]["name"] == "changed drawings"
+            && info["roots"][1]["name"] == "additional drawings"
+            && info["relative_path_root_id"] == info["roots"][0]["root_id"],
+        "reconnected server did not use both selected workspaces in order",
+    )?;
+    drop(wire);
+    let repeated = call(&["install-prepare"], Some(&edit))?;
+    ensure(
+        repeated["workspace_changed"] == false
+            && repeated["changes"] == json!([])
+            && activate(&repeated)?["client_reconnect_required"] == false
+            && fs::read(root.join("active.json"))? == active,
+        "saving identical settings changed the installation",
+    )?;
+    fs::rename(home.join("bin/claude-unavailable"), home.join("bin/claude"))?;
+    // A missing execute bit needs an explicit repair, even with identical bytes.
+    use std::os::unix::fs::PermissionsExt;
+    let entry = root.join("bin/inkscape-mcp");
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o600))?;
+    ensure(
+        call(&["install-inspect"], None)?["installed"]["bootstrap_damaged"] == true,
+        "non-executable launcher was reported healthy",
+    )?;
+    let mut repair = request.clone();
+    repair["expect_installed"] = json!(true);
+    repair["expected_connected"] = repair["clients"].clone();
+    repair["workspace_changed"] = json!(true);
+    let review = call(&["install-prepare"], Some(&repair))?;
+    ensure(
+        review["workspace_changed"] == true
+            && review["changes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(entry)),
+        "repair lost the explicit workspace or skipped launcher permissions",
+    )?;
+    activate(&review)?;
+    ensure(
+        fs::metadata(&entry)?.permissions().mode() & 0o100 != 0
+            && call(&["install-inspect"], None)?["workspace"] == request["workspace"],
+        "repair did not save the requested folder and executable mode",
+    )?;
+    ensure(
+        fs::read(root.join("installation-last.json"))? == last_upgrade,
+        "settings or same-version repair replaced the component rollback record",
+    )?;
+    let previous = json(&root.join("active.json"))?["previous"]["instructions"]["version"].clone();
+    let restored = call(&["rollback"], None)?;
+    ensure(
+        previous.is_string()
+            && restored["instructions_version"] == previous
+            && fs::metadata(&entry)?.permissions().mode() & 0o100 != 0
+            && call(&["install-inspect"], None)?["workspace"] == request["workspace"],
+        "rollback undid the repair instead of restoring the previous instructions",
+    )?;
+    Ok(())
+}
 pub fn run(args: &Args) -> Result<()> {
     args.check(&["--package", "--output", "--manager-app"])?;
     let package = args.required("--package")?.canonicalize()?;
@@ -936,10 +1074,11 @@ pub fn run(args: &Args) -> Result<()> {
             && fs::read(root.join("active.json"))? == active_before_noop,
         "no-op activation replaced rollback history or selected state",
     )?;
+    settings_acceptance(&launcher, &home, &root, &output_dir, &retry)?;
     legacy_acceptance(&launcher, &output_dir, &request, &inkscape)?;
     custom_engine_acceptance(&launcher, &output_dir, &request, &inkscape)?;
     stale_binding_acceptance(&launcher, &output_dir, &request)?;
-    let report = json!({"passed":true,"custom_engine_reused":true,"missing_engine_picker_repair":true,"publication_boundaries":changes.len()+1,"fresh_clients":["codex","claude"],"client_profiles":"synthetic","mcp_doctor_stdio":"real native package","native_gui":false,"installed_user_runtime_changed":false,"missing_client_exercised":missing_client_exercised,"failed_probe_exercised":failed_probe_exercised,"ownership_refusal_exercised":ownership_refusal_exercised,"foreign_binding_refused":true,"skill_conflict_preserved":true,"legacy_custom_root_migration":true,"component_recovery":true,"multi_root_inspection_preserved":true,"no_op_preserves_rollback":true,"build_info":json(&inkscape_mcp_rust::runtime_layout::library(&package).join("package.json"))?["build_info"],"results":["read-only discovery","unknown request, symlink workspace and overlap refused","foreign binding refused","skill conflict preserves selection/customization","multiple legacy candidates require choice","legacy migration into custom root","preparation preserves bindings","every file boundary recovers twice","fresh activation","byte-bound bootstrap discovery","component recovery through Manager operation","preferences/comments","customized/removed skills","equal-content instruction version upgrade","no-op activation preserves rollback history","retry","saved channel","original drawing preservation"]});
+    let report = json!({"passed":true,"custom_engine_reused":true,"missing_engine_picker_repair":true,"publication_boundaries":changes.len()+1,"fresh_clients":["codex","claude"],"client_profiles":"synthetic","mcp_doctor_stdio":"real native package","native_gui":false,"installed_user_runtime_changed":false,"missing_client_exercised":missing_client_exercised,"failed_probe_exercised":failed_probe_exercised,"ownership_refusal_exercised":ownership_refusal_exercised,"foreign_binding_refused":true,"skill_conflict_preserved":true,"legacy_custom_root_migration":true,"component_recovery":true,"multi_root_inspection_preserved":true,"settings_reconnect_preserves_components":true,"no_op_preserves_rollback":true,"build_info":json(&inkscape_mcp_rust::runtime_layout::library(&package).join("package.json"))?["build_info"],"results":["read-only discovery","unknown request, symlink workspace and overlap refused","foreign binding refused","skill conflict preserves selection/customization","multiple legacy candidates require choice","legacy migration into custom root","preparation preserves bindings","every file boundary recovers twice","fresh activation","byte-bound bootstrap discovery","component recovery through Manager operation","preferences/comments","customized/removed skills","equal-content instruction version upgrade","no-op activation preserves rollback history","retry","saved channel","original drawing preservation"]});
     // Ensure the final selector is verified independently of GUI status labels.
     let settings = storage::json(&root.join("settings.json"))?;
     inkscape_mcp_rust::update::install::probe(
