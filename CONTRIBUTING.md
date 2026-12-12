@@ -239,6 +239,19 @@ Claude, clean-machine or native Inkscape acceptance.
 
 ### Native installer distribution checkpoint
 
+For a private Developer ID update rehearsal on Apple Silicon macOS, use a verified
+package and a new directory. Add `--keychain ABSOLUTE_PATH` to select a keychain.
+
+```sh
+scripts/dev-tools.sh build-local-candidate --package VERIFIED_PACKAGE --output NEW_DIRECTORY \
+  --identity 'Developer ID Application: NAME (TEAM)' --team-id TEAM
+```
+
+This command signs and verifies the Runtime, Manager and DMG with secure timestamps.
+It hardens native code, fixes the channel to `prerelease` and uses the tag
+`local-candidate`. It skips notarization, Gatekeeper assessment and publication.
+`local-candidate-evidence.json` records both `notarized` and `gatekeeper_verified` as false.
+
 See [the distribution contract](docs/install/macos-manager-distribution.md) for the
 new `build-distribution` and `installer-acceptance` development commands and scoped
 limitations. Both require a verified package and a new output directory. These commands

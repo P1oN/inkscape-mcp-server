@@ -77,18 +77,11 @@ struct Signing {
 }
 impl Signing {
     fn parse(args: &Args) -> Result<Self> {
-        let identity = args.values.get("--identity").cloned();
-        let team = args.values.get("--team-id").cloned();
-        let profile = args.values.get("--notary-profile").cloned();
-        let keychain = args.values.get("--keychain").map(PathBuf::from);
-        if let Some(path) = &keychain {
+        if !args.flag("--identity") && !args.flag("--team-id") && !args.flag("--notary-profile") {
             ensure(
-                path.is_absolute() && path.is_file() && !path.is_symlink(),
-                "keychain must be an existing absolute regular path",
+                !args.flag("--keychain"),
+                "keychain requires Developer ID signing",
             )?;
-        }
-        if identity.is_none() && team.is_none() && profile.is_none() {
-            ensure(keychain.is_none(), "keychain requires Developer ID signing")?;
             return Ok(Self {
                 identity: "-".into(),
                 team: None,
@@ -96,19 +89,35 @@ impl Signing {
                 keychain: None,
             });
         }
+        let profile = args
+            .values
+            .get("--notary-profile")
+            .filter(|v| inkscape_mcp_rust::update::manifests::identifier(v))
+            .ok_or("Developer ID distribution requires a bounded notarization keychain profile")?;
+        Self::developer_id(args, Some(profile.clone()))
+    }
+    fn developer_id(args: &Args, profile: Option<String>) -> Result<Self> {
+        let identity = args.values.get("--identity").cloned();
+        let team = args.values.get("--team-id").cloned();
+        let keychain = args.values.get("--keychain").map(PathBuf::from);
+        if let Some(path) = &keychain {
+            ensure(
+                path.is_absolute() && path.is_file() && !path.is_symlink(),
+                "keychain must be an existing absolute regular path",
+            )?;
+        }
         ensure(
             identity.as_ref().is_some_and(|v| {
-                v.starts_with("Developer ID Application:")
+                v.strip_prefix("Developer ID Application:")
+                    .is_some_and(|name| !name.trim().is_empty())
                     && v.len() <= 256
                     && !v.contains(['\n', '\r', '\0'])
             }) && team.as_ref().is_some_and(|v| {
                 v.len() == 10
                     && v.bytes()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            }) && profile
-                .as_ref()
-                .is_some_and(|v| inkscape_mcp_rust::update::manifests::identifier(v)),
-            "Developer ID preparation requires an Application identity, ten-character Team ID, and bounded notarization keychain profile",
+            }),
+            "Developer ID preparation requires an Application identity and ten-character Team ID",
         )?;
         Ok(Self {
             identity: identity.unwrap(),
@@ -139,7 +148,8 @@ impl Signing {
                     .args(["--display", "--verbose=4"])
                     .arg(path),
             )?;
-            verify_developer_signature_info(&info, macho(path).unwrap_or(false))?;
+            let native = path.extension().is_some_and(|e| e == "app") || macho(path)?;
+            verify_developer_signature_info(&info, native)?;
         }
         Ok(())
     }
@@ -464,7 +474,34 @@ fn plist(executable: &str, identifier: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{executable}</string><key>CFBundleIdentifier</key><string>{identifier}</string><key>CFBundleName</key><string>Inkscape MCP Runtime</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>2</string><key>LSMinimumSystemVersion</key><string>15.0</string></dict></plist>"#
     )
 }
-pub fn run(args: &Args) -> Result<()> {
+struct Build<'a> {
+    signing: Signing,
+    channel: &'a str,
+    tag: &'a str,
+    evidence_name: &'static str,
+}
+fn build_settings(args: &Args) -> Result<Build<'_>> {
+    if args.command == "build-local-candidate" {
+        args.check(&[
+            "--package",
+            "--output",
+            "--identity",
+            "--team-id",
+            "--keychain",
+        ])?;
+        args.required("--package")?;
+        args.required("--output")?;
+        return Ok(Build {
+            signing: Signing::developer_id(args, None)?,
+            channel: "prerelease",
+            tag: "local-candidate",
+            evidence_name: "local-candidate-evidence.json",
+        });
+    }
+    ensure(
+        args.command == "build-distribution",
+        "unknown distribution command",
+    )?;
     args.check(&[
         "--package",
         "--output",
@@ -496,6 +533,20 @@ pub fn run(args: &Args) -> Result<()> {
         inkscape_mcp_rust::update::manifests::identifier(tag),
         "invalid distribution tag",
     )?;
+    Ok(Build {
+        signing,
+        channel,
+        tag,
+        evidence_name: "distribution-evidence.json",
+    })
+}
+pub fn run(args: &Args) -> Result<()> {
+    let Build {
+        signing,
+        channel,
+        tag,
+        evidence_name,
+    } = build_settings(args)?;
     ensure(
         cfg!(target_os = "macos") && cfg!(target_arch = "aarch64"),
         "distribution checkpoint requires native Apple Silicon macOS",
@@ -791,24 +842,19 @@ pub fn run(args: &Args) -> Result<()> {
         )?;
     }
     let dmg_root = tempfile::tempdir()?;
-    inkscape_mcp_rust::update::storage::copy_tree(
-        &app,
-        &dmg_root
-            .path()
-            .canonicalize()?
-            .join("Inkscape MCP Manager.app"),
-        1024 * 1024 * 1024,
-    )?;
+    let copied = dmg_root
+        .path()
+        .canonicalize()?
+        .join("Inkscape MCP Manager.app");
+    inkscape_mcp_rust::update::storage::copy_tree(&app, &copied, 1024 * 1024 * 1024)?;
     if signing.team.is_some() {
-        let copied = dmg_root
-            .path()
-            .canonicalize()?
-            .join("Inkscape MCP Manager.app");
         output(
             Command::new("/usr/bin/codesign")
                 .args(["--verify", "--deep", "--strict"])
                 .arg(&copied),
         )?;
+    }
+    if signing.profile.is_some() {
         output(
             Command::new("/usr/bin/xcrun")
                 .args(["stapler", "validate"])
@@ -843,13 +889,89 @@ pub fn run(args: &Args) -> Result<()> {
         code.iter().map(|(target,origin)|Ok(json!({"source":origin,"path":target,"source_sha256":hash(&source.join(origin))?,"final_sha256":hash(&runtime.join(target))?}))).collect::<Result<_>>()?
     };
     let evidence = json!({"format":2,"candidate_inventory_sha256":hash(&source.join("FILES.json"))?,"build_info":metadata["build_info"],"candidate_package_build":candidate_metadata["build_info"],"runtime_reused":reference.is_some(),"runtime_reference":if let Some(reference) = &reference {json(&reference.join("inkscape-mcp-update.json"))?["runtime"].clone()}else{Value::Null},"layout":"macos-runtime-app-v2","signing":if signing.team.is_some(){"Developer ID Application; secure timestamp; hardened runtime"}else{"ad-hoc relocation checkpoint; Rust and Manager hardened; private GLib tools require Developer ID for hardening"},"private_glib_hardened":signing.team.is_some(),"developer_id_verified":signing.team.is_some(),"team_id":signing.team,"notarized":signing.profile.is_some(),"notarization":{"runtime":runtime_notary,"manager":manager_notary,"dmg":dmg_notary},"dmg_sha256":hash(&dmg)?,"dmg_bytes":fs::metadata(&dmg)?.len(),"channel":channel,"tag":tag,"gatekeeper_verified":false,"relocation_signatures_verified":true,"code":final_code,"runtime_archive_sha256":hash(&archive_path)?,"manager_application":app});
-    write_json(&out.join("distribution-evidence.json"), &evidence)?;
+    write_json(&out.join(evidence_name), &evidence)?;
     println!("{}", serde_json::to_string(&evidence)?);
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn candidate_args() -> Args {
+        Args {
+            command: "build-local-candidate".into(),
+            values: [
+                ("--package", "verified-package"),
+                ("--output", "fresh-output"),
+                (
+                    "--identity",
+                    "Developer ID Application: Fixture (ABCDE12345)",
+                ),
+                ("--team-id", "ABCDE12345"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect(),
+        }
+    }
+    #[test]
+    fn local_candidate_requires_developer_id_and_refuses_release_options() {
+        for key in ["--package", "--output", "--identity", "--team-id"] {
+            let mut args = candidate_args();
+            args.values.remove(key);
+            assert!(build_settings(&args).is_err(), "missing {key}");
+        }
+        for (key, value) in [
+            ("--identity", "-"),
+            ("--identity", "Developer ID Application: "),
+            ("--team-id", "abcde12345"),
+            ("--keychain", "relative.keychain"),
+            ("--notary-profile", "fixture"),
+            ("--tag", "v1.0.0"),
+            ("--channel", "stable"),
+            ("--instructions", "alternate"),
+            ("--runtime-reference", "previous"),
+        ] {
+            let mut args = candidate_args();
+            args.values.insert(key.into(), value.into());
+            assert!(build_settings(&args).is_err(), "{key}");
+        }
+    }
+    #[test]
+    fn local_signing_is_separate_from_release_and_recovery() {
+        let mut args = candidate_args();
+        let local = build_settings(&args).unwrap();
+        assert_eq!(local.channel, "prerelease");
+        assert_eq!(local.tag, "local-candidate");
+        assert_eq!(local.evidence_name, "local-candidate-evidence.json");
+        assert_eq!(local.signing.team.as_deref(), Some("ABCDE12345"));
+        assert!(local.signing.profile.is_none());
+        let scratch = tempfile::tempdir().unwrap();
+        for label in ["runtime", "manager", "dmg"] {
+            let result = notarize(
+                &scratch.path().join(label),
+                scratch.path(),
+                label,
+                &local.signing,
+                false,
+            )
+            .unwrap();
+            assert!(result.is_null());
+        }
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+
+        args.command = "build-distribution".into();
+        assert!(build_settings(&args).is_err());
+        args.values
+            .insert("--notary-profile".into(), "fixture".into());
+        let release = build_settings(&args).unwrap();
+        assert_eq!(release.signing.profile.as_deref(), Some("fixture"));
+        assert_eq!(release.evidence_name, "distribution-evidence.json");
+        args.values.remove("--notary-profile");
+        args.values.remove("--package");
+        args.command = "resume-notarization".into();
+        args.values.insert("--label".into(), "runtime".into());
+        assert!(resume(&args).unwrap_err().to_string().contains("profile"));
+    }
     #[test]
     fn accepted_log_binds_submission_input_and_fixed_signed_container() {
         let id = "31c8eeca-65c4-45d2-a4c1-ec66f2e3b688";
