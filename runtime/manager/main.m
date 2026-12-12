@@ -27,6 +27,24 @@ static NSBox *managerCard(NSView *content) {
 }
 static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constraintEqualToAnchor:parent.widthAnchor].active=YES;}
 
+// Keep the centered primary action legible on inactive and dark windows too.
+// NSButton still owns keyboard, focus and accessibility behavior.
+@interface ManagerUpdateButton : NSButton
+@end
+@implementation ManagerUpdateButton
+- (void)drawRect:(NSRect)dirty {
+    NSColor *fill=[NSColor colorWithSRGBRed:0.39 green:0.30 blue:0.82 alpha:1];
+    if(!self.enabled)fill=NSColor.systemGrayColor;
+    else if(self.highlighted)fill=[fill blendedColorWithFraction:0.16 ofColor:NSColor.blackColor];
+    [fill setFill];[[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+    NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSSize size=[self.title sizeWithAttributes:style];
+    [self.title drawAtPoint:NSMakePoint(round(NSMidX(self.bounds)-size.width/2),
+                                      round(NSMidY(self.bounds)-size.height/2)) withAttributes:style];
+}
+@end
+
 @interface ManagerDocumentView : NSView
 @end
 @implementation ManagerDocumentView
@@ -97,6 +115,13 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @property NSTask *checkTask;
 @property NSUInteger generation;
 @property BOOL startupChecked;
+@property NSDictionary *componentCheck;
+@property NSDictionary *managerCheckResult;
+@property NSString *componentCheckError;
+@property NSString *managerCheckError;
+@property NSArray *updateHistory;
+@property NSDate *lastUpdateCheck;
+@property NSTask *diagnosticTask;
 @property NSScrollView *connectionScroll;
 @property NSView *connectionStatus;
 @property NSView *connectionActions;
@@ -121,6 +146,8 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @implementation Manager
 #import "update_views.h"
 #import "technical_details.h"
+#import "updates_home.h"
+#import "connection_check.h"
 - (NSButton *)button:(NSString *)title action:(SEL)action {
     NSButton *button=[NSButton buttonWithTitle:title target:self action:action];
     button.bezelStyle=NSBezelStyleRounded;
@@ -151,7 +178,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
     BOOL selected=self.codex.state==NSControlStateValueOn || self.claude.state==NSControlStateValueOn;
     self.installButton.enabled=idle && self.inspected && !self.recoveryRequired && (self.preparation || self.reviewingUpdate || (self.workspace && self.inkscape && selected));
     self.cancelButton.hidden=self.preparation==nil;self.cancelButton.enabled=idle && self.preparation!=nil;
-    self.managerUpdateButton.enabled=idle && self.managerOffer!=nil && !self.preparation && !self.managerReview;
+    self.managerUpdateButton.enabled=idle && !self.recoveryRequired && self.managerOffer!=nil && !self.preparation && !self.managerReview;
     self.checkButton.hidden=NO;self.checkButton.enabled=idle && !self.preparation;
     BOOL components=idle && self.inspected && self.configuring && !self.recoveryRequired && !self.preparation;
     for(NSButton *button in self.updateButtons)button.enabled=components;
@@ -236,7 +263,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
     [stack addArrangedSubview:managerStack(@[self.advancedButton,managerLabel(@"Advanced",12,NSColor.labelColor),managerLabel(@"Installation, versions & recovery",11,NSColor.secondaryLabelColor)],NSUserInterfaceLayoutOrientationHorizontal,8)];
     [self.candidates setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];self.candidates.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;
     NSStackView *found=managerStack(@[self.candidates,[self button:@"Use selection" action:@selector(selectCandidate:)],[self button:@"Choose installation…" action:@selector(choose:)]],NSUserInterfaceLayoutOrientationHorizontal,8);
-    NSButton *settings=[self button:@"Settings & versions" action:@selector(showSettings:)];[stack addArrangedSubview:settings];
+    NSButton *settings=[self button:@"Software updates…" action:@selector(showSettings:)];[stack addArrangedSubview:settings];
     NSButton *instructions=[self button:@"Instructions only" action:@selector(instructions:)];NSButton *runtime=[self button:@"Runtime only" action:@selector(runtime:)];
     self.rollbackButton=[self button:@"Roll back" action:@selector(rollback:)];[self.updateButtons addObjectsFromArray:@[instructions,runtime]];
     NSStackView *advancedContent=managerStack(@[managerLabel(@"MCP installation",12,NSColor.labelColor),self.installationLabel,found,self.installed,managerStack(@[instructions,runtime,self.rollbackButton],NSUserInterfaceLayoutOrientationHorizontal,8),managerLabel(@"Your drawings and unrelated client settings are preserved. New monitoring is off.",11,NSColor.secondaryLabelColor)],NSUserInterfaceLayoutOrientationVertical,12);
@@ -277,11 +304,12 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 }
 - (void)cancelPrepared:(id)sender {if(self.running)return;self.preparation=nil;self.cancelButton.enabled=NO;[self inspect];}
 - (void)changeOptions:(id)sender {
+    BOOL hadUpdate=self.updateAvailable;
     [self invalidateCheck];
     self.preparation=nil;
     if(sender!=self.channel){
         self.configurationChanged=YES;
-        if(self.hasInstallation && self.updateAvailable)self.available.stringValue=@"An update is available. Save your changes before updating.";
+        if(self.hasInstallation && hadUpdate)self.available.stringValue=@"An update is available. Save your changes before updating.";
     }
     if(sender==self.channel){[[NSUserDefaults standardUserDefaults] setObject:self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease" forKey:@"SelectedUpdateChannel"];self.updateAvailable=NO;self.available.stringValue=self.hasInstallation ? @"Check for updates on the selected channel." : @"The bundled version is ready to install offline.";}
     if(!self.recoveryRequired)[self setPhase:@"ready" message:self.codex.state!=NSControlStateValueOn && self.claude.state!=NSControlStateValueOn ? @"Select at least one client to continue." : !self.workspace ? @"Choose an SVG workspace to continue. Installation works offline." : !self.inkscape ? @"Choose Inkscape to continue." : self.configuring ? @"Review connection changes. The installed runtime and instructions will be kept." : self.repairRequired ? @"Review the bundled versions before repairing this installation." : @"Review your choices to verify the MCP connection before installing."];
@@ -294,6 +322,11 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 }
 - (void)selectPath:(NSString *)path {
     [self invalidateCheck];self.completionMessage=nil;self.inspected=NO;
+    self.hasInstallation=NO;self.installedComponents=nil;self.updateHistory=nil;self.rollbackAvailable=NO;
+    self.clientDiscovery=nil;self.recoveryRequired=NO;self.repairRequired=NO;self.managerRecoveryRequired=NO;
+    self.installed.stringValue=@"Installation has not been verified yet.";
+    self.available.stringValue=@"Check the selected installation first.";
+    self.managerAvailable.stringValue=@"";self.summary.stringValue=@"Checking installation…";
     if([[NSFileManager defaultManager] fileExistsAtPath:[path stringByAppendingPathComponent:@".inkscape-mcp-local/setup.conf"]]){self.legacySource=path;self.installButton.title=@"Upgrade existing installation";[self run:@[@"install-inspect",@"--source",path] request:nil];}
     else {self.legacySource=nil;self.installation=path;[[NSUserDefaults standardUserDefaults] setObject:path forKey:@"InstallationDirectory"];[self inspect];}
     [self setPath:self.installation label:self.installationLabel];
@@ -346,11 +379,24 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 - (void)instructions:(id)sender {[self update:@[@"--instructions"]];}
 - (void)runtime:(id)sender {[self update:@[@"--runtime"]];}
 - (void)both:(id)sender {[self update:@[]];}
-- (void)rollback:(id)sender {[self run:@[@"rollback"] request:nil];}
+- (BOOL)confirmRollback {
+    NSAlert *alert=[NSAlert new];alert.messageText=@"Restore the previous connection?";
+    alert.informativeText=@"This can restore earlier versions, client settings and managed skills. Manager and your drawings will stay unchanged.";
+    [alert addButtonWithTitle:@"Cancel"];[alert addButtonWithTitle:@"Roll back"];
+    return [alert runModal]==NSAlertSecondButtonReturn;
+}
+- (void)rollback:(id)sender {
+    if(!self.rollbackButton.enabled || self.running || !self.inspected || self.preparation || self.recoveryRequired || self.repairRequired || !self.rollbackAvailable)return;
+    NSUInteger generation=self.generation;
+    if(![self confirmRollback] || self.generation!=generation)return;
+    [self backToConnection:sender];[self run:@[@"rollback"] request:nil];
+}
 - (void)recover:(id)sender {self.managerFailureBeforeActivation=NO;if([[NSFileManager defaultManager] fileExistsAtPath:self.installation])[self run:@[@"install-recover"] request:nil];else [self inspect];}
 - (void)update:(NSArray *)options {NSMutableArray *args=[NSMutableArray arrayWithObjects:@"update",@"--check",nil];[args addObjectsFromArray:options];[args addObjectsFromArray:@[@"--channel",self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease"]];[self run:args request:nil];}
 - (void)invalidateCheck {
-    self.managerOffer=nil;self.managerReview=nil;
+    self.managerOffer=nil;self.managerReview=nil;self.updateAvailable=NO;
+    self.componentCheck=nil;self.managerCheckResult=nil;
+    self.componentCheckError=nil;self.managerCheckError=nil;self.lastUpdateCheck=nil;
     NSTask *managerTask=self.managerCheckTask;self.managerCheckTask=nil;
     if(managerTask.running){[managerTask terminate];dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{if(managerTask.running)kill(managerTask.processIdentifier,SIGKILL);});}
     self.generation++;NSTask *task=self.checkTask;self.checkTask=nil;
@@ -361,6 +407,8 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 }
 - (void)applyCheck:(NSDictionary *)result error:(NSString *)error generation:(NSUInteger)generation installation:(NSString *)installation channel:(NSInteger)channel {
     if(![self acceptsCheck:generation installation:installation channel:channel])return;
+    if(!error && ![result[@"update_available"] isKindOfClass:NSNumber.class])error=@"Incomplete update check.";
+    self.componentCheck=error ? nil : result;self.componentCheckError=error;self.lastUpdateCheck=[NSDate date];
     self.updateAvailable=!error && [result[@"update_available"] boolValue];
     if(error)self.available.stringValue=[NSString stringWithFormat:@"Update check unavailable. %@ Local setup remains available.",error];
     else if(self.updateAvailable){
@@ -371,18 +419,21 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
         self.available.stringValue=[NSString stringWithFormat:@"Runtime — %@\nInstructions — %@",plan[@"runtime"][@"reason"],plan[@"instructions"][@"reason"]];
     }else self.available.stringValue=@"No newer compatible update on this channel.";
     self.previewChannelButton.hidden=!(error && channel==0 && [error isEqualToString:@"no compatible update release found on the selected channel"]);
-    [self refreshControls];
+    [self refreshControls];[self refreshUpdatePages];
 }
 - (void)startUpdateCheck {
-    [self startManagerCheck];
-    if(self.checkTask || self.running || self.preparation || self.managerReview || self.recoveryRequired)return;
+    if(self.checkTask || self.managerCheckTask || self.running || self.preparation || self.managerReview)return;
+    self.componentCheck=nil;self.managerCheckResult=nil;self.componentCheckError=nil;self.managerCheckError=nil;
+    self.updateAvailable=NO;self.managerOffer=nil;
+    [self refreshControls];[self startManagerCheck];
+    if(self.recoveryRequired)return;
     NSString *executable=[[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/inkscape-mcp-launcher"];
     NSTask *task=[NSTask new];task.executableURL=[NSURL fileURLWithPath:executable];
     NSUInteger generation=self.generation;NSString *installation=[self.installation copy];NSInteger channel=self.channel.indexOfSelectedItem;
     task.arguments=@[@"manager-check",@"--source",[NSBundle mainBundle].resourcePath,@"--install-dir",installation,@"--channel",channel==0 ? @"stable" : @"prerelease",@"--json"];
     NSPipe *output=[NSPipe pipe];task.standardOutput=output;task.standardError=[NSFileHandle fileHandleWithNullDevice];task.standardInput=[NSFileHandle fileHandleWithNullDevice];
     NSError *error=nil;if(![task launchAndReturnError:&error]){[self applyCheck:nil error:@"Unable to start the bundled update checker." generation:generation installation:installation channel:channel];return;}
-    self.checkTask=task;self.available.stringValue=@"Checking GitHub for compatible updates…";
+    self.checkTask=task;self.available.stringValue=@"Checking GitHub for compatible updates…";[self refreshUpdatePages];
     __block BOOL timedOut=NO;NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+22;
     managerTaskDeadline(task,20,2,^BOOL{return self.checkTask==task;},^{timedOut=YES;});
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
@@ -401,10 +452,13 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 }
 - (void)applyManagerCheck:(NSDictionary *)result error:(NSString *)error generation:(NSUInteger)generation installation:(NSString *)installation channel:(NSInteger)channel {
     if(![self acceptsManagerCheck:generation installation:installation channel:channel])return;
+    if(!error && (![result[@"manager_update_available"] isKindOfClass:NSNumber.class] ||
+       ([result[@"manager_update_available"] boolValue] && ![result[@"manager_available"] isKindOfClass:NSDictionary.class])))error=@"Incomplete Manager check.";
+    self.managerCheckResult=error ? nil : result;self.managerCheckError=error;self.lastUpdateCheck=[NSDate date];
     self.managerOffer=!error && [result[@"manager_update_available"] boolValue] ? result[@"manager_available"] : nil;
     self.managerAvailable.stringValue=error ? [NSString stringWithFormat:@"Manager check unavailable: %@ Local setup remains available.",error] : self.managerOffer ? [NSString stringWithFormat:@"Manager %@ is available. Review the verified download before restarting.",self.managerOffer[@"tag"]] : @"No newer Manager on this channel.";
     [self refreshControls];
-    if([self.managerPage isEqual:@"settings"])[self renderManagerPage];
+    [self refreshUpdatePages];
 }
 - (void)startManagerCheck {
     if(self.managerCheckTask || self.running || self.preparation || self.managerReview)return;
@@ -413,7 +467,7 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     task.arguments=@[@"manager-online-check",@"--install-dir",installation,@"--channel",channel==0 ? @"stable" : @"prerelease",@"--json"];
     NSPipe *output=[NSPipe pipe];task.standardOutput=output;task.standardError=[NSFileHandle fileHandleWithNullDevice];task.standardInput=[NSFileHandle fileHandleWithNullDevice];
     NSError *error=nil;if(![task launchAndReturnError:&error]){[self applyManagerCheck:nil error:@"Unable to start Manager checker." generation:generation installation:installation channel:channel];return;}
-    self.managerCheckTask=task;self.managerAvailable.stringValue=@"Checking GitHub for Manager updates…";if([self.managerPage isEqual:@"settings"])[self renderManagerPage];
+    self.managerCheckTask=task;self.managerAvailable.stringValue=@"Checking GitHub for Manager updates…";[self refreshUpdatePages];
     __block BOOL timedOut=NO;NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+22;
     managerTaskDeadline(task,20,2,^BOOL{return self.managerCheckTask==task;},^{timedOut=YES;});
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
@@ -426,7 +480,7 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     });
 }
 - (void)updateManager:(id)sender {
-    if(!self.managerOffer || self.running || self.preparation || self.managerReview)return;
+    if(!self.managerOffer || self.running || self.preparation || self.managerReview || self.recoveryRequired)return;
     self.reviewOffer=self.managerOffer;self.managerFailure=nil;self.managerFailureBeforeActivation=YES;[self showManagerPage:@"preparing"];
     [self run:@[@"manager-online-prepare",@"--channel",self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease"] request:nil];
 }
@@ -585,6 +639,10 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
         NSString *message=[result[@"client_reconnect_required"] boolValue] ? @"Reconnect the MCP server in your client to load the update." : @"No client restart is needed.";
         if([result[@"skill_reload_required"] boolValue])message=[message stringByAppendingString:@" Reload the agent skill."];
         if([result[@"skipped_skills"] count])message=[message stringByAppendingString:@" Skipped skills were preserved."];
+        if([arguments containsObject:@"rollback"] || [arguments containsObject:@"update"]){
+            self.completionMessage=message;self.updateHistory=nil;
+            [self inspect];return;
+        }
         [self setPhase:@"completed" message:message];
     });
 }
@@ -592,6 +650,7 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
     [self bindManagerContext];self.inspected=YES;
     NSString *completion=self.completionMessage;self.completionMessage=nil;
     NSInteger requestedChannel=self.channel.indexOfSelectedItem;
+    self.updateHistory=[result[@"update_history"] isKindOfClass:NSArray.class] ? result[@"update_history"] : @[];
     self.installedComponents=result[@"installed"];self.managerRecoveryRequired=[result[@"manager_recovery_required"] boolValue];
     self.hasInstallation=result[@"installed"]!=nil;self.recoveryRequired=[result[@"recovery_required"] boolValue];self.configurationChanged=NO;self.updateAvailable=NO;self.clientDiscovery=result[@"clients"];
     self.preparation=nil;self.repairRequired=[result[@"state"] isEqual:@"damaged"] && !self.recoveryRequired;
@@ -630,12 +689,21 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
     if(self.managerRecoveryRequired){self.managerFailure=self.startupFailure ?: result[@"manager_update_error"];self.startupFailure=nil;[self showManagerPage:@"recovery"]; }
     else if(self.startupFailure){NSString *failure=self.startupFailure;self.startupFailure=nil;[self failManagerUpdate:failure];}
     else if(self.managerOutcome){if([result[@"manager_update_error"] isKindOfClass:NSString.class])self.managerWarning=result[@"manager_update_error"];[self showManagerPage:@"settings"];}
-    if(!self.startupChecked){NSString *saved=[[NSUserDefaults standardUserDefaults] stringForKey:@"UpdateChannel"] ?: [[NSUserDefaults standardUserDefaults] stringForKey:@"SelectedUpdateChannel"];if(saved)[self.channel selectItemAtIndex:[saved isEqualToString:@"stable"] ? 0 : 1];self.startupChecked=YES;}[self startUpdateCheck];
+    if(!self.startupChecked && self.configuring && !self.recoveryRequired && !self.managerPage && !self.managerWarning && !self.legacySource && self.workspace && self.inkscape && ![result[@"saved_inkscape_missing"] boolValue]){
+        [self showSettings:nil];
+    }
+    if(!self.startupChecked){NSString *saved=[[NSUserDefaults standardUserDefaults] stringForKey:@"UpdateChannel"] ?: [[NSUserDefaults standardUserDefaults] stringForKey:@"SelectedUpdateChannel"];if(saved)[self.channel selectItemAtIndex:[saved isEqualToString:@"stable"] ? 0 : 1];self.startupChecked=YES;}
+    if(self.checksOnOpen)[self startUpdateCheck];
+    else {
+        self.available.stringValue=@"Choose Check updates to check for a newer version.";
+        self.managerAvailable.stringValue=@"Automatic checks are off.";
+        [self refreshUpdatePages];
+    }
 }
 - (void)showInstalled:(NSDictionary *)result {
     self.installedComponents=result;
     self.hasInstallation=YES;self.rollbackAvailable=[result[@"rollback_available"] boolValue];
-    self.summary.stringValue=[NSString stringWithFormat:@"Runtime · %@",self.runtimeOrigin];
+    self.summary.stringValue=@"Your local SVG connection";
     NSString *manager=[[NSBundle mainBundle] objectForInfoDictionaryKey:@"InkscapeMCPBuildID"] ?: @"unknown";
     NSString *managerDistribution=[[NSBundle mainBundle] objectForInfoDictionaryKey:@"InkscapeMCPDistribution"] ?: @"development";
     NSDictionary *signature=result[@"manager_helper_signing"];

@@ -451,7 +451,7 @@ fn verify_prepared(root: &Path, plan: &Plan, review: &str) -> Result<()> {
 /// A verified new Manager acknowledges actual startup. Launch Services success
 /// alone is not activation success. The old app/bootstrap remain available.
 fn finish_online(root: &Path, source: &Path) -> Result<Option<bool>> {
-    if !root.join("manager-journal.json").exists() {
+    if !present(&root.join("manager-journal.json")) {
         return Ok(None);
     }
     let plan = load(root, "manager-journal.json")?;
@@ -494,7 +494,7 @@ fn finish_online(root: &Path, source: &Path) -> Result<Option<bool>> {
 }
 
 pub fn recover_online(root: &Path) -> Result<bool> {
-    if !root.join("manager-journal.json").exists() {
+    if !present(&root.join("manager-journal.json")) {
         return Ok(false);
     }
     let plan = load(root, "manager-journal.json")?;
@@ -603,7 +603,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
         let restart = reopen(root, &plan);
         if restart.is_ok() {
             let deadline = Instant::now() + Duration::from_secs(30);
-            while root.join("manager-journal.json").exists() && Instant::now() < deadline {
+            while present(&root.join("manager-journal.json")) && Instant::now() < deadline {
                 if acknowledged(root, review) {
                     return Ok(json!({"manager_ready":true,"manager_application":plan.target}));
                 }
@@ -612,7 +612,7 @@ pub fn activate_online(root: &Path, review: &str, parent_pid: i32) -> Result<Val
             if acknowledged(root, review) {
                 return Ok(json!({"manager_ready":true,"manager_application":plan.target}));
             }
-            if !root.join("manager-journal.json").exists() {
+            if !present(&root.join("manager-journal.json")) {
                 return Err("Manager update ended without its matching startup acknowledgment, possibly because offline recovery restored the previous app. Review the retained Manager outcome/backups before retrying.".into());
             }
         }
@@ -841,7 +841,7 @@ fn load(root: &Path, name: &str) -> Result<Plan> {
     Ok(plan)
 }
 fn recover(root: &Path) -> Result<()> {
-    if !root.join("manager-journal.json").exists() {
+    if !present(&root.join("manager-journal.json")) {
         return Ok(());
     }
     let plan = load(root, "manager-journal.json")?;
@@ -856,7 +856,7 @@ fn recover_plan_with(
     plan: &Plan,
     mut checkpoint: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    if !root.join("manager-journal.json").exists() {
+    if !present(&root.join("manager-journal.json")) {
         return Ok(());
     }
     if present(&plan.stage) && inventory(&plan.stage, 1024 * 1024 * 1024)? != plan.after {
@@ -1101,6 +1101,17 @@ pub fn activate(root: &Path, id: &str, parent_pid: i32) -> Result<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dangling_manager_journal_is_not_a_completed_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let journal = root.join("manager-journal.json");
+        std::os::unix::fs::symlink(root.join("missing"), &journal).unwrap();
+        assert!(recover_online(&root).is_err());
+        assert!(recover(&root).is_err());
+        assert!(journal.is_symlink());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn verified_snapshot_rejects_modified_signed_instructions() {
@@ -1262,7 +1273,7 @@ mod tests {
         let outcome: Value = json(&root.join("manager-recovery.json")).unwrap();
         assert_eq!(outcome["state"], "recovered");
         assert_eq!(outcome["preparation_id"], plan.id);
-        assert!(!root.join("manager-journal.json").exists());
+        assert!(!present(&root.join("manager-journal.json")));
         write_json(&root.join("manager-prepared.json"), &plan).unwrap();
         write_json(
             &root.join("manager-outcome.json"),
@@ -1621,7 +1632,7 @@ mod tests {
         publish_files(&root, &plan, |_| Ok(())).unwrap();
         assert!(!acknowledged(&root, &review));
         commit_manager_journal(&root).unwrap();
-        assert!(!root.join("manager-journal.json").exists());
+        assert!(!present(&root.join("manager-journal.json")));
         assert!(acknowledged(&root, &review));
         assert!(!recover_online(&root).unwrap());
         assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.after);
@@ -1635,7 +1646,7 @@ mod tests {
         let review = FileIdentity::of(&serde_json::to_vec(&plan).unwrap()).sha256;
         publish_files(&root, &plan, |_| Ok(())).unwrap();
         recover_plan(&root, &plan).unwrap();
-        assert!(!root.join("manager-journal.json").exists());
+        assert!(!present(&root.join("manager-journal.json")));
         assert!(!acknowledged(&root, &review));
     }
     #[test]
@@ -1685,7 +1696,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 before
             );
-            assert!(root.join("manager-journal.json").exists());
+            assert!(present(&root.join("manager-journal.json")));
         }
     }
     #[test]
@@ -1701,7 +1712,7 @@ mod tests {
             recover_plan(&root, &plan).unwrap();
             assert_eq!(inventory(&plan.target, 1000).unwrap(), plan.before.unwrap());
             assert_eq!(inventory(&plan.stage, 1000).unwrap(), plan.after);
-            assert!(!root.join("manager-journal.json").exists());
+            assert!(!present(&root.join("manager-journal.json")));
         }
     }
     #[test]

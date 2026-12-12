@@ -7,11 +7,13 @@
 @property NSArray *lastArguments;
 @property NSDictionary *lastRequest;
 @property NSUInteger checksStarted;
+@property BOOL approveRollback;
 @property NSDictionary *activatedReview;
 @property NSPasteboard *testPasteboard;
 @end
 @implementation TestManager
 - (void)run:(NSArray *)arguments request:(NSDictionary *)request {self.lastArguments=arguments;self.lastRequest=request;}
+- (BOOL)confirmRollback {return self.approveRollback;}
 - (void)startUpdateCheck {self.checksStarted++;}
 - (void)beginManagerActivation:(NSDictionary *)result {self.activatedReview=result;}
 - (NSPasteboard *)technicalPasteboard {return self.testPasteboard;}
@@ -29,11 +31,23 @@ static NSView *identifiedView(NSView *root, NSString *identifier) {
 static void captureView(NSView *view, NSString *name) {
     NSString *directory=NSProcessInfo.processInfo.environment[@"COMPACT_MANAGER_SNAPSHOTS"];if(!directory)return;
     NSBitmapImageRep *bitmap=[view bitmapImageRepForCachingDisplayInRect:view.bounds];[view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+    // A hidden view has no window backing. Draw the native background behind
+    // the captured content so screenshots also show light appearance text.
+    NSGraphicsContext *context=[NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    [NSGraphicsContext saveGraphicsState];[NSGraphicsContext setCurrentContext:context];
+    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        [NSColor.windowBackgroundColor setFill];
+        NSRectFillUsingOperation(NSMakeRect(0,0,bitmap.pixelsWide,bitmap.pixelsHigh),NSCompositingOperationDestinationOver);
+    }];
+    [NSGraphicsContext restoreGraphicsState];
     NSData *png=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     require([png writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES],@"cannot retain native layout snapshot");
 }
 int main(void) {@autoreleasepool {
     [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    NSString *iconPath=[[@(__FILE__) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"artwork/Manager.icns"];
+    NSImage *appIcon=[[NSImage alloc] initWithContentsOfFile:iconPath];if(appIcon)NSApp.applicationIconImage=appIcon;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"DisableStartupUpdateChecks"];
     TestManager *manager=[TestManager new];[manager buildWindow];
     for(NSString *json in @[@"[]",@"1",@"\"text\"",@"null",@"{broken"]){require(managerResponse([json dataUsingEncoding:NSUTF8StringEncoding])==nil,@"malformed helper root reaches dictionary subscripting");}
     [manager applyInspection:@{@"state":@"not_installed",@"clients":@[],@"candidates":@[]}];
@@ -49,7 +63,7 @@ int main(void) {@autoreleasepool {
     [manager applyInspection:@{@"state":@"installed",@"installed":installed,@"workspace":@"/owned/drawings",@"inkscape":@"/Applications/Inkscape.app/Contents/MacOS/inkscape",@"candidates":@[],@"clients":@[@{@"name":@"codex",@"binding":@{@"status":@"selected"}},@{@"name":@"claude",@"available":@NO}]}];
     require(manager.installButton.enabled && manager.checkButton.enabled && manager.rollbackButton.enabled,@"installed management actions unavailable");
     require(![manager.clientHint.stringValue containsString:@"was not found"],@"unselected client masks the next step");
-    require([manager.summary.stringValue containsString:@"v1.0.0"] && ![manager.summary.stringValue containsString:@"v-test"],@"runtime is labelled with a mixed pair tag");
+    require([manager.runtimeOrigin containsString:@"v1.0.0"] && ![manager.summary.stringValue containsString:@"v-test"],@"runtime is labelled with a mixed pair tag");
     [manager install:nil];
     require([manager.lastRequest[@"expected_connected"] isEqual:@[@"codex"]] && [manager.lastRequest[@"expect_installed"] isEqual:@YES] && [manager.lastRequest[@"configure_only"] boolValue] && ![manager.lastRequest[@"workspace_changed"] boolValue] && ![manager.lastRequest[@"inkscape_changed"] boolValue] && ![manager.lastRequest[@"install_skills"] boolValue],@"unchanged settings can replace installed components or add a skill");
     manager.workspace=@"/owned/other";[manager changeOptions:manager.workspaceLabel];
@@ -68,7 +82,7 @@ int main(void) {@autoreleasepool {
     [manager changeOptions:manager.codex];require(manager.preparation==nil && manager.cancelButton.hidden,@"changed options retain stale preparation");
     manager.updateAvailable=YES;manager.configurationChanged=NO;[manager refreshControls];[manager install:nil];
     require([manager.installButton.title isEqual:@"Review update"] && [manager.lastArguments.firstObject isEqual:@"update"] && [manager.lastArguments containsObject:@"--check"],@"available update bypasses component review");
-    NSDictionary *available=@{@"update_available":@YES,@"available":@{@"distribution":@"v99.0.0"}};
+    NSDictionary *available=@{@"update_available":@YES,@"available":@{@"distribution":@"v99.0.0"},@"plan":@{@"release":@"v99.0.0",@"runtime":@{@"changes":@YES,@"to":@"87651234"},@"instructions":@{@"changes":@YES,@"to_content":@"112233445566"}}};
     NSUInteger generation=manager.generation;NSInteger channel=manager.channel.indexOfSelectedItem;NSString *installation=manager.installation;
     [manager applyCheck:available error:nil generation:generation installation:installation channel:channel];require(manager.updateAvailable && [manager.available.stringValue containsString:@"v99.0.0"],@"new update not offered");
     [manager applyCheck:@{@"update_available":@NO} error:nil generation:generation installation:installation channel:channel];require(!manager.updateAvailable,@"no-update response retained old offer");
@@ -102,9 +116,9 @@ int main(void) {@autoreleasepool {
     require(manager.checkButton.enabled && !manager.rollbackButton.enabled && !manager.recoverButton.hidden,@"interrupted installation hides recovery or independent Manager check");
     NSDictionary *managerUpdate=@{@"manager_update_available":@YES,@"manager_available":@{@"tag":@"v100.0.0",@"manager_build":@"manager-new",@"bootstrap":@{@"build_id":@"bootstrap-new"}}};
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
-    require(manager.managerOffer!=nil && manager.managerUpdateButton.enabled,@"incomplete/damaged runtime hides independent Manager offer");
+    require(manager.managerOffer!=nil && !manager.managerUpdateButton.enabled,@"unfinished recovery must hold the Manager offer");
     [manager applyCheck:nil error:@"launcher upgrade required" generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
-    require(manager.managerOffer!=nil && manager.managerUpdateButton.enabled,@"runtime compatibility failure hides Manager update");
+    require(manager.managerOffer!=nil && !manager.managerUpdateButton.enabled,@"recovery gate bypassed by a component error");
     manager.recoveryRequired=NO;
     [manager applyCheck:nil error:@"launcher upgrade required" generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
     require(manager.managerOffer!=nil && manager.managerUpdateButton.enabled && [manager.available.stringValue containsString:@"launcher upgrade required"],@"accepted runtime compatibility failure hides Manager update");
@@ -115,12 +129,13 @@ int main(void) {@autoreleasepool {
     manager.preparation=@"review";[manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];require(manager.managerOffer==nil,@"Manager reply replaces prepared review");manager.preparation=nil;
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:@"/different-root" channel:manager.channel.indexOfSelectedItem];require(manager.managerOffer==nil,@"Manager reply crosses installation");
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:1-manager.channel.indexOfSelectedItem];require(manager.managerOffer==nil,@"Manager reply crosses channel");
-    manager.managerOffer=nil;[manager showSettings:nil];
-    require([manager.pageManagerAction.title isEqual:@"Check Manager updates"],@"settings lacks read-only check action");
+    manager.managerOffer=nil;manager.repairRequired=NO;[manager showSettings:nil];
+    require(identifiedView(manager.managerPanel,@"component-summary")==nil,@"build table leaked into the update summary");
+    require([manager.pageManagerAction.title isEqual:@"Try again"],[NSString stringWithFormat:@"settings lacks read-only check action (%@ %@)",manager.pageManagerAction.title,[(NSTextField *)identifiedView(manager.managerPanel,@"update-status") stringValue]]);
     [manager applyManagerCheck:managerUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
-    require([manager.pageManagerAction.title isEqual:@"Review Manager update"] && manager.pageManagerAction.enabled,@"accepted discovery leaves stale visible action");
+    require([manager.pageManagerAction.title isEqual:@"Review updates…"] && manager.pageManagerAction.enabled,@"accepted discovery leaves stale visible action");
     [manager applyManagerCheck:@{@"manager_update_available":@NO} error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
-    require([manager.pageManagerAction.title isEqual:@"Check Manager updates"],@"no-update response leaves misleading Review action");
+    require([manager.pageManagerAction.title isEqual:@"Check now"],@"no-update response leaves misleading Review action");
     // Cancel restores a usable offer immediately, but never retains activation consent.
     NSDictionary *review=@{@"review_id":@"reviewed-hash",@"manager_application":@"/owned/Applications/Manager.app",@"baseline_healthy":@YES,@"installed_manager":@{@"InkscapeMCPDistribution":@"v1.0.0",@"InkscapeMCPBuildID":@"manager-old",@"InkscapeMCPRevision":@"old-revision"},@"target_manager":@{@"tag":@"v2.0.0",@"manager_build":@"manager-new",@"manager_revision":@"new-revision",@"publisher":@"publisher",@"bootstrap":@{@"build_id":@"bootstrap-new",@"source_revision":@"new-source",@"executable":@{@"sha256":@"full-target-hash"}},@"launcher_version":@2,@"text_interface":@1,@"helper_protocol":@5,@"component_format":@1},@"bootstrap_changes":@[@{@"destination":@"/owned/custom profile/bin/inkscape-mcp",@"from":@{@"sha256":@"full-before-hash"},@"to":@{@"sha256":@"full-after-hash"}}]};
     manager.reviewOffer=managerUpdate[@"manager_available"];[manager invalidateCheck];[manager presentManagerReview:review];
@@ -130,6 +145,7 @@ int main(void) {@autoreleasepool {
     require(manager.managerOffer==nil && manager.managerReview==review,@"background check replaces consent context");
     [manager cancelManagerReview:nil];
     require([manager.managerPage isEqual:@"settings"] && manager.managerReview==nil && manager.managerOffer!=nil && manager.pagePrimary.enabled && manager.managerUpdateButton.enabled && manager.activatedReview==nil,@"Cancel leaves stale offer or activation consent");
+    require([manager.availableManager[@"tag"] isEqual:manager.managerOffer[@"tag"]],@"cancel hid the restored offer in Versions");
     [manager updateManager:nil];require([manager.lastArguments.firstObject isEqual:@"manager-online-prepare"],@"retry after Cancel skips preparation");
     [manager presentManagerReview:review];[manager confirmManagerReview:nil];
     require(manager.activatedReview==review && manager.managerReview==nil,@"confirmation is not bound to the displayed plan");
@@ -137,10 +153,13 @@ int main(void) {@autoreleasepool {
     require(manager.activatedReview==nil,@"context change keeps stale consent");
     [manager startupManagerFailed:@"Actual startup acknowledgment failed"];require([manager.lastArguments.firstObject isEqual:@"install-inspect"],@"startup failure does not inspect recovery state");
     [manager applyInspection:@{@"state":@"damaged",@"recovery_required":@YES,@"manager_recovery_required":@YES,@"manager_update_error":@"Owned Manager recovery details",@"clients":@[],@"candidates":@[]}];
-    require([manager.managerPage isEqual:@"recovery"] && [manager.pagePrimary.title isEqual:@"Recover Manager"],@"Manager recovery is hidden in a generic footer");
+    require([manager.managerPage isEqual:@"recovery"] && [manager.pageSecondary.title isEqual:@"Back to connection"] && [manager.pagePrimary.title isEqual:@"Recover Manager"],@"Manager recovery is hidden in a generic footer");
     [manager applyInspection:@{@"state":@"installed",@"installed":installed,@"manager_update_recovered":@YES,@"clients":@[],@"candidates":@[]}];
     require([manager.managerOutcome isEqual:@"restored"] && [manager.managerPage isEqual:@"settings"],@"verified restoration loses its outcome");
-    manager.rollbackAvailable=YES;manager.recoveryRequired=NO;[manager rollbackFromSettings:nil];
+    manager.rollbackAvailable=YES;manager.recoveryRequired=NO;[manager refreshControls];
+    manager.lastArguments=@[@"before-rollback"];[manager rollbackFromSettings:nil];
+    require([manager.lastArguments.firstObject isEqual:@"before-rollback"] && [manager.managerPage isEqual:@"settings"],@"cancelled rollback changed files or navigated away");
+    manager.approveRollback=YES;[manager rollbackFromSettings:nil];
     require(manager.managerPage==nil && [manager.lastArguments.firstObject isEqual:@"rollback"],@"rollback result or failure would be hidden behind Settings");
     NSMutableDictionary *newVersions=[installed mutableCopy];newVersions[@"runtime_build"]=@"runtime-after-rollback";[manager showInstalled:newVersions];[manager showSettings:nil];
     require([manager.installedComponents[@"runtime_build"] isEqual:@"runtime-after-rollback"],@"Settings keeps an old snapshot after component operations");
@@ -171,7 +190,55 @@ int main(void) {@autoreleasepool {
     NSString *longPath=[@"/owned" stringByAppendingString:[@"/a long directory with spaces" stringByPaddingToLength:800 withString:@"/a long directory with spaces" startingAtIndex:0]];
     manager.installation=longPath;manager.testPasteboard=[NSPasteboard pasteboardWithUniqueName];
     [manager showInstalled:@{@"distribution":@"combined-pair",@"runtime_distribution":@"bundled",@"runtime_build":runtimeBuild,@"runtime_revision":fullHash,@"instructions_content":content,@"instructions_version":fullHash,@"launcher_build":@"6da567f34a7f2858",@"launcher_version":@2}];
+    [manager invalidateCheck];manager.managerOutcome=nil;manager.managerWarning=nil;
     [manager showSettings:nil];
+    NSButton *automatic=(NSButton *)identifiedView(manager.managerPanel,@"check-on-launch");
+    require(automatic && automatic.state==NSControlStateValueOn,@"expected automatic checks on first launch");
+    automatic.state=NSControlStateValueOff;[manager toggleChecksOnOpen:automatic];
+    TestManager *reopen=[TestManager new];[reopen buildWindow];
+    [reopen applyInspection:@{@"state":@"installed",@"installed":installed,@"workspace":@"/owned/drawings",@"inkscape":@"/owned/inkscape",@"clients":@[],@"candidates":@[]}];
+    require(!reopen.checksOnOpen && !reopen.checksStarted && [reopen.managerPage isEqual:@"settings"],@"disabled checks made a request on launch");
+    [reopen settingsPrimary:nil];require(reopen.checksStarted==1,@"manual check is unavailable when automatic checks are off");
+    automatic.state=NSControlStateValueOn;[manager toggleChecksOnOpen:automatic];
+    NSMutableArray *checks=[NSMutableArray new];
+    for(NSString *name in @[@"installation",@"inkscape",@"workspace",@"launcher",@"runtime",@"signature",@"receipt",@"mcp",@"codex",@"claude"])
+        [checks addObject:@{@"name":name,@"status":[name isEqual:@"claude"] ? @"skipped" : @"ok"}];
+    NSDictionary *healthy=managerConnectionSummary(@{@"status":@"ok",@"checks":checks});
+    require([healthy[@"status"] isEqual:@"ok"],@"verified connection lost");
+    NSWindow *diagnostics=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,460,222) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    [manager showConnectionSummary:healthy inSheet:diagnostics];
+    [diagnostics.contentView layoutSubtreeIfNeeded];captureView(diagnostics.contentView,@"diagnostics.png");
+    require([managerConnectionSummary(nil)[@"status"] isEqual:@"unavailable"],@"unavailable diagnostics appear healthy");
+    require([managerConnectionSummary(@{@"status":@"error",@"checks":@[@{@"name":@"installation",@"status":@"error"}]})[@"status"] isEqual:@"error"],@"missing installation is a success");
+    require([manager releaseNotesURL:@"v0.1.12"] && ![manager releaseNotesURL:@"../other"] && ![manager releaseNotesURL:@"https://example.com"],@"release notes accept arbitrary destinations");
+    NSDictionary *noUpdate=@{@"update_available":@NO,@"plan":@{@"runtime":@{@"reason":@"Already installed"},@"instructions":@{@"reason":@"Already installed"}}};
+    [manager applyCheck:noUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+    [manager applyManagerCheck:nil error:@"Offline" generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+    require([manager.pageManagerAction.title isEqual:@"Try again"],@"a partial failure looks up to date");
+    for(NSNumber *offer in @[@NO,@YES]){
+        [manager applyManagerCheck:offer.boolValue ? managerUpdate : @{@"manager_update_available":@NO} error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+        [manager applyCheck:offer.boolValue ? available : noUpdate error:nil generation:manager.generation installation:manager.installation channel:manager.channel.indexOfSelectedItem];
+        NSTextField *label=(NSTextField *)identifiedView(manager.managerPanel,@"update-status");
+        require([label.stringValue isEqual:offer.boolValue ? @"Updates available" : @"You’re up to date"],@"independent updates did not converge");
+        for(NSAppearanceName appearance in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]){
+            manager.window.appearance=[NSAppearance appearanceNamed:appearance];
+            for(NSNumber *width in @[@620,@680,@800]){
+                [manager.window setContentSize:NSMakeSize(width.doubleValue,width.intValue==800 ? 812 : 600)];[manager.window.contentView layoutSubtreeIfNeeded];
+                for(NSButton *button in @[manager.pageManagerAction,manager.pagePrimary,manager.pageSecondary]){
+                    NSRect rect=[button convertRect:button.bounds toView:manager.window.contentView];
+                    require(NSContainsRect(manager.window.contentView.bounds,rect),@"updates action leaves window");
+                    require(button.alignment==NSTextAlignmentCenter,@"button title is not centered");
+                }
+                if(width.intValue==680)captureView(manager.window.contentView,[NSString stringWithFormat:@"updates-%@-%@.png",offer.boolValue ? @"available" : @"current",[appearance isEqual:NSAppearanceNameAqua] ? @"light" : @"dark"]);
+            }
+        }
+    }
+    manager.updateHistory=@[@{@"component":@"Runtime",@"from":@"v0.1.11",@"to":@"v0.1.12",@"when":@1795000000,@"time_source":@"record_modified"}];
+    [manager versions:nil];
+    NSMutableSet *values=[NSMutableSet new];
+    for(NSView *v in descendants(manager.managerPanel))if([v isKindOfClass:NSTextField.class])[values addObject:((NSTextField *)v).stringValue];
+    require([values containsObject:@"v0.1.11 → v0.1.12"] && [values containsObject:@"Build 87651234"] && [values containsObject:@"Content 11223344"],@"history or available versions are missing");
+    require([[[manager releaseNotesURL:@"v99.0.0"] absoluteString] isEqual:@"https://github.com/P1oN/inkscape-mcp-server/releases/tag/v99.0.0"],@"release notes went to a different target");
     require([[manager shortIdentity:fullHash] isEqual:@"1b1b8f3b"],@"overview does not use the approved eight-character preview");
     require([[manager shortIdentity:nil] isEqual:@"Not recorded"],@"missing build metadata becomes a fake abbreviated identity");
     require([[manager runtimeOrigin] isEqual:@"Bundled"],@"runtime incorrectly inherits the combined pair version");
@@ -188,7 +255,7 @@ int main(void) {@autoreleasepool {
         captureView(manager.window.contentView,[appearance isEqual:NSAppearanceNameAqua] ? @"settings-light.png" : @"settings-dark.png");
     }
     [manager showTechnicalDetails:nil];NSWindow *details=manager.detailsWindow;
-    require(details!=nil && [manager.managerPage isEqual:@"settings"],@"technical details unexpectedly navigates away from Settings");
+    require(details!=nil && [manager.managerPage isEqual:@"versions"],@"technical details unexpectedly navigates away from Settings");
     [manager showTechnicalDetails:nil];require(manager.detailsWindow==details,@"technical details opened twice");
     NSMutableArray<ManagerCopyButton *> *copies=[NSMutableArray new];ManagerCopyButton *instructionsCopy=nil,*pathCopy=nil,*allCopy=nil;
     for(NSView *view in descendants(details.contentView))if([view isKindOfClass:ManagerCopyButton.class]){
@@ -237,7 +304,7 @@ int main(void) {@autoreleasepool {
     }
     NSDate *feedbackDeadline=[NSDate dateWithTimeIntervalSinceNow:2.1];while(feedbackDeadline.timeIntervalSinceNow>0)[NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:feedbackDeadline];
     require([instructionsCopy.title isEqual:@"Copy"] && [allCopy.title isEqual:@"Copy all details"],@"copy feedback does not restore the original button titles");
-    [manager closeExactChanges:nil];require(manager.detailsWindow==nil && [manager.managerPage isEqual:@"settings"],@"Done loses the Settings context");
+    [manager closeExactChanges:nil];require(manager.detailsWindow==nil && [manager.managerPage isEqual:@"versions"],@"Done loses the Settings context");
     [manager.testPasteboard releaseGlobally];manager.testPasteboard=nil;
     manager.installation=originalRoot;manager.installedComponents=nil;manager.state=@"damaged";
     require([[[manager technicalFields][1] objectForKey:@"value"] isEqual:@"Not verified"],@"damaged installation invents absent component identities");
@@ -254,6 +321,10 @@ int main(void) {@autoreleasepool {
         NSRect path=[manager.workspaceLabel convertRect:manager.workspaceLabel.bounds toView:content];
         require(NSMinX(path)>=0 && NSMaxX(path)<=NSWidth(content.bounds),@"long path overflows the window");
     }
+    manager.installedComponents=installed;manager.hasInstallation=YES;manager.updateAvailable=YES;
+    manager.updateHistory=@[@{}];[manager selectPath:@"/owned/new-installation"];
+    require(!manager.inspected && !manager.installedComponents && !manager.updateHistory && !manager.updateAvailable,@"unverified path inherits a previous profile");
+    [manager reviewConnection:nil];require([manager.lastArguments.firstObject isEqual:@"install-inspect"],@"incomplete inspection permits an update");
     [manager.window orderOut:nil];fprintf(stdout,"Manager UI state and action routing passed\n");
     return 0;
 }}

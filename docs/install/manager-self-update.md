@@ -1,10 +1,25 @@
 # Reviewed Manager updates
 
-**Settings & versions** shows each component's version/source separately from its
-short build/content ID. Open **Build IDs & paths** for selectable complete values,
-app/installation/Inkscape paths and bundled-helper signing status. **Copy** copies
-a field's full value; **Copy all details** copies the complete displayed inventory.
-The sheet supports scrolling and Escape / Done returns to Settings.
+For an existing, healthy connection, Manager opens **Software updates**. Choose
+**Done** to reach your connection settings. From there, **Software updates…**
+returns to the status screen. First installation and recovery keep their own
+steps. A successful check shows **Updates available** or **You’re up to date**.
+A failed or incomplete check never counts as confirmation that everything is current.
+
+Choose **Review updates…** to see a plan. If both the connection and Manager
+have updates, choose which one to review first. Each change needs confirmation.
+**Check for updates when Manager opens** is on by default. Turn it off for
+manual checks. **Check now**, **Check again** and an explicit channel change
+still work. No background agent is installed.
+
+**Versions and history** shows the installed and available components, saved
+version changes and links to release notes on GitHub. These links open only
+when clicked. **Roll back components…** asks before restoring earlier versions,
+which can include client settings and managed skills. **Build IDs & paths**
+opens selectable complete values and the helper signing status. **Copy** copies
+a field's full value. **Copy all details** copies the displayed inventory.
+**Check connection…** runs [local diagnostics](troubleshooting.md) on the saved
+installation. It does not verify whether a client has a running MCP session.
 
 Current sources implement Issue [#63](https://github.com/P1oN/inkscape-mcp-server/issues/63).
 The feature becomes available in a separately authorized signed distribution; historical
@@ -30,9 +45,9 @@ metadata stops the check.
 Choose **Review Manager update…** to download and verify the candidate. Review lists the
 installed and target Manager/bootstrap identities, exact destination, changed bootstrap files
 and hashes, publisher, and restart requirement. Only **Update Manager and restart** authorizes
-publication. Cancelling keeps the verified stage and leaves installed files unchanged. Settings immediately
-restores the Review action; another review runs preparation again before asking for consent.
-Settings & versions lists Manager, runtime, instruction content and permanent launcher
+publication. Cancelling keeps the verified stage and leaves installed files unchanged. Manager immediately
+restores the Review action. Another review runs preparation again before asking for consent.
+Versions and history lists Manager, runtime, instruction content and permanent launcher
 separately. Full paths, revisions and hashes are available in **View exact file changes**,
 a scrollable view separate from the main confirmation. Preparation, handoff, permissions,
 recovery and completion each have readable dedicated views. **Back to settings** only
