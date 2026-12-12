@@ -21,7 +21,7 @@
     self.pageSecondary.enabled=idle;
     self.pageManagerAction.enabled=idle && !self.preparation && self.managerCheckTask==nil;
     self.pagePrimary.enabled=idle && ![@[@"preparing",@"handoff"] containsObject:self.managerPage ?: @""];
-    if([self.managerPage isEqual:@"settings"])self.pageSecondary.enabled=idle && self.hasInstallation && self.rollbackAvailable && !self.recoveryRequired && !self.preparation;
+    if([self.managerPage isEqual:@"settings"])self.pageSecondary.enabled=self.rollbackButton.enabled;
 }
 - (void)showManagerPage:(NSString *)page {self.managerPage=page;[self renderManagerPage];}
 - (void)showSettings:(id)sender {if(!self.running && !self.managerReview)[self showManagerPage:@"settings"];}
@@ -32,7 +32,7 @@
 }
 - (void)retryManagerInspection:(id)sender {if(self.running)return;[self backToSettings:sender];[self inspect];}
 - (void)settingsPrimary:(id)sender {if(self.managerOffer)[self updateManager:sender];else [self startUpdateCheck];}
-- (void)rollbackFromSettings:(id)sender {if(self.running || !self.rollbackAvailable || self.recoveryRequired || self.preparation)return;[self backToConnection:sender];[self rollback:sender];}
+- (void)rollbackFromSettings:(id)sender {if(self.running || !self.inspected || self.repairRequired || !self.rollbackAvailable || self.recoveryRequired || self.preparation)return;[self backToConnection:sender];[self rollback:sender];}
 - (void)presentManagerReview:(NSDictionary *)result {
     self.managerReview=result;[self showManagerPage:@"review"];
 }
@@ -93,7 +93,7 @@
 - (void)renderManagerPage {
     BOOL visible=self.managerPage!=nil;self.managerPanel.hidden=!visible;self.connectionScroll.hidden=visible;self.connectionStatus.hidden=visible;self.connectionActions.hidden=visible;
     for(NSView *view in self.managerPanel.subviews.copy)[view removeFromSuperview];self.pagePrimary=nil;self.pageSecondary=nil;self.pageManagerAction=nil;self.pageProgress=nil;
-    if(!visible){self.summary.stringValue=self.hasInstallation ? [NSString stringWithFormat:@"Runtime installed · %@",self.installedComponents[@"distribution"] ?: @"Current runtime"] : @"Connect your SVG workspace to your AI tools.";return;}
+    if(!visible){self.summary.stringValue=self.hasInstallation ? [NSString stringWithFormat:@"Runtime · %@",self.runtimeOrigin] : @"Connect your SVG workspace to your AI tools.";return;}
     NSString *page=self.managerPage;BOOL settings=[page isEqual:@"settings"],review=[page isEqual:@"review"],preparing=[page isEqual:@"preparing"],handoff=[page isEqual:@"handoff"],recovery=[page isEqual:@"recovery"];
     self.summary.stringValue=settings ? @"Your local SVG connection" : review ? @"Review the application and launcher update together" : preparing ? @"Preparing a candidate; installed files are unchanged" : handoff ? @"The reviewed update is being handed off" : recovery ? @"An interrupted Manager update needs attention" : @"Update stopped before completion";
     NSString *heading=settings ? @"Settings & versions" : review ? [NSString stringWithFormat:@"Update Manager to %@?",self.managerReview[@"target_manager"][@"tag"]] : preparing ? @"Preparing the Manager update" : handoff ? @"Restarting Manager to finish" : recovery ? @"The Manager update needs recovery" : @"Manager cannot update this copy";

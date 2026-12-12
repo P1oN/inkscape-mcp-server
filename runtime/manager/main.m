@@ -74,6 +74,11 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
 @property NSString *installation;
 @property NSString *workspace;
 @property NSString *inkscape;
+@property NSString *savedWorkspace;
+@property NSString *savedInkscape;
+@property BOOL repairRequired;
+@property BOOL inspected;
+@property NSString *completionMessage;
 @property NSString *legacySource;
 @property NSString *preparation;
 @property NSString *state;
@@ -121,12 +126,18 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
     button.bezelStyle=NSBezelStyleRounded;
     [self.buttons addObject:button]; return button;
 }
+- (BOOL)configuring {
+    return self.hasInstallation && !self.legacySource && !self.repairRequired;
+}
+- (BOOL)reviewingUpdate {
+    return self.configuring && self.updateAvailable && !self.configurationChanged && !self.preparation;
+}
 - (void)setPhase:(NSString *)phase message:(NSString *)message {
     self.state=phase; self.status.stringValue=message; self.status.toolTip=message;
     BOOL failed=[phase isEqualToString:@"failed"] || [phase isEqualToString:@"damaged"];
     BOOL busy=self.running!=nil || [phase isEqualToString:@"loading"];
     BOOL setup=!self.hasInstallation && ![phase isEqualToString:@"prepared"];
-    self.statusTitle.stringValue=failed ? @"Needs attention" : busy ? @"Working…" : [phase isEqualToString:@"prepared"] ? @"Ready to install" : [phase isEqualToString:@"completed"] ? @"All set" : setup ? @"Finish setup" : @"Ready";
+    self.statusTitle.stringValue=failed ? @"Needs attention" : busy ? @"Working…" : [phase isEqualToString:@"prepared"] ? (self.configuring ? @"Ready to save settings" : self.repairRequired ? @"Ready to repair" : @"Ready to install") : [phase isEqualToString:@"completed"] ? @"All set" : setup ? @"Finish setup" : @"Ready";
     self.statusIcon.image=[NSImage imageWithSystemSymbolName:failed ? @"exclamationmark.circle.fill" : busy ? @"arrow.triangle.2.circlepath" : setup ? @"info.circle.fill" : @"checkmark.circle.fill" accessibilityDescription:self.statusTitle.stringValue];
     self.statusIcon.contentTintColor=failed ? NSColor.systemOrangeColor : busy ? NSColor.secondaryLabelColor : setup ? NSColor.controlAccentColor : NSColor.systemGreenColor;
     [self refreshControls];
@@ -135,13 +146,16 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
     BOOL idle=self.running==nil;
     for(NSButton *button in self.buttons)button.enabled=idle;
     self.channel.enabled=idle;self.candidates.enabled=idle;
-    self.installButton.title=self.preparation ? @"Install now" : self.hasInstallation && self.updateAvailable && !self.configurationChanged ? @"Review update" : self.hasInstallation || self.legacySource ? @"Review changes" : @"Review installation";
-    self.installButton.enabled=idle && (self.preparation || (self.hasInstallation && self.updateAvailable && !self.configurationChanged) || (self.workspace && self.inkscape && (self.codex.state==NSControlStateValueOn || self.claude.state==NSControlStateValueOn)));
+    if(self.preparation)self.installButton.title=self.configuring ? @"Save settings" : self.repairRequired ? @"Repair now" : @"Install now";
+    else self.installButton.title=self.reviewingUpdate ? @"Review update" : self.repairRequired ? @"Review repair" : self.configuring ? @"Review changes" : self.legacySource ? @"Review upgrade" : @"Review installation";
+    BOOL selected=self.codex.state==NSControlStateValueOn || self.claude.state==NSControlStateValueOn;
+    self.installButton.enabled=idle && self.inspected && !self.recoveryRequired && (self.preparation || self.reviewingUpdate || (self.workspace && self.inkscape && selected));
     self.cancelButton.hidden=self.preparation==nil;self.cancelButton.enabled=idle && self.preparation!=nil;
     self.managerUpdateButton.enabled=idle && self.managerOffer!=nil && !self.preparation && !self.managerReview;
     self.checkButton.hidden=NO;self.checkButton.enabled=idle && !self.preparation;
-    for(NSButton *button in self.updateButtons)button.enabled=idle && self.hasInstallation && !self.recoveryRequired && !self.preparation;
-    self.rollbackButton.enabled=idle && self.hasInstallation && self.rollbackAvailable && !self.recoveryRequired && !self.preparation;
+    BOOL components=idle && self.inspected && self.configuring && !self.recoveryRequired && !self.preparation;
+    for(NSButton *button in self.updateButtons)button.enabled=components;
+    self.rollbackButton.enabled=components && self.rollbackAvailable;
     self.recoverButton.hidden=!self.recoveryRequired && ![@[@"failed",@"damaged"] containsObject:self.state ?: @""];
     self.progress.hidden=idle;[self refreshManagerControls];
     self.channelHint.stringValue=self.channel.indexOfSelectedItem==0 ? @"Stable releases are recommended for everyday use." : @"Prereleases include preview features and may be less stable.";
@@ -152,7 +166,7 @@ static void managerFill(NSView *view, NSView *parent) {[view.widthAnchor constra
         else if(selected && [client[@"name"] isEqualToString:@"claude"] && ![client[@"available"] boolValue])hint=@"Claude Code was not found. Install it before connecting, or deselect it.";
         if(selected && [client[@"name"] isEqualToString:@"codex"] && client[@"config"]){NSString *explanation=[client[@"error"] isKindOfClass:NSString.class] ? client[@"error"] : client[@"binding"][@"explanation"];hint=[NSString stringWithFormat:@"Codex profile: %@\nConfiguration: %@\n%@",client[@"profile"],client[@"config"],explanation ?: hint];}
     }
-    self.clientHint.stringValue=hint;
+    self.clientHint.stringValue=self.configuring ? [hint stringByAppendingString:@" Unchecked clients keep their current registrations."] : hint;
 }
 - (NSTextField *)pathLabel:(NSString *)path {
     NSTextField *label=[NSTextField labelWithString:path.stringByAbbreviatingWithTildeInPath];label.font=[NSFont systemFontOfSize:12];label.textColor=NSColor.secondaryLabelColor;label.lineBreakMode=NSLineBreakByTruncatingMiddle;label.selectable=YES;label.toolTip=path;
@@ -256,13 +270,21 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 - (BOOL)windowShouldClose:(NSWindow *)sender {if(self.running){self.status.stringValue=@"Wait for the current operation to finish before closing.";return NO;}return YES;}
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {return YES;}
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {if(self.running){self.status.stringValue=@"Wait for the current operation to finish before closing.";return NSTerminateCancel;}return NSTerminateNow;}
-- (void)inspect {[self bindManagerContext];[self setPhase:@"loading" message:@"Checking installed files and client settings…"];[self run:@[@"install-inspect"] request:nil];}
+- (void)inspect {
+    [self bindManagerContext];self.inspected=NO;
+    [self setPhase:@"loading" message:@"Checking installed files and client settings…"];
+    [self run:self.legacySource ? @[@"install-inspect",@"--source",self.legacySource] : @[@"install-inspect"] request:nil];
+}
 - (void)cancelPrepared:(id)sender {if(self.running)return;self.preparation=nil;self.cancelButton.enabled=NO;[self inspect];}
 - (void)changeOptions:(id)sender {
     [self invalidateCheck];
-    self.preparation=nil;if(sender!=self.channel)self.configurationChanged=YES;
+    self.preparation=nil;
+    if(sender!=self.channel){
+        self.configurationChanged=YES;
+        if(self.hasInstallation && self.updateAvailable)self.available.stringValue=@"An update is available. Save your changes before updating.";
+    }
     if(sender==self.channel){[[NSUserDefaults standardUserDefaults] setObject:self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease" forKey:@"SelectedUpdateChannel"];self.updateAvailable=NO;self.available.stringValue=self.hasInstallation ? @"Check for updates on the selected channel." : @"The bundled version is ready to install offline.";}
-    if(!self.recoveryRequired)[self setPhase:@"ready" message:self.codex.state!=NSControlStateValueOn && self.claude.state!=NSControlStateValueOn ? @"Select at least one client to continue." : !self.workspace ? @"Choose an SVG workspace to continue. Installation works offline." : !self.inkscape ? @"Choose Inkscape to continue." : @"Review your choices to verify the MCP connection before installing."];
+    if(!self.recoveryRequired)[self setPhase:@"ready" message:self.codex.state!=NSControlStateValueOn && self.claude.state!=NSControlStateValueOn ? @"Select at least one client to continue." : !self.workspace ? @"Choose an SVG workspace to continue. Installation works offline." : !self.inkscape ? @"Choose Inkscape to continue." : self.configuring ? @"Review connection changes. The installed runtime and instructions will be kept." : self.repairRequired ? @"Review the bundled versions before repairing this installation." : @"Review your choices to verify the MCP connection before installing."];
     else [self refreshControls];
     if(sender==self.channel)[self startUpdateCheck];
 }
@@ -271,7 +293,7 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     if([panel runModal]==NSModalResponseOK){[self selectPath:panel.URL.path];}
 }
 - (void)selectPath:(NSString *)path {
-    [self invalidateCheck];
+    [self invalidateCheck];self.completionMessage=nil;self.inspected=NO;
     if([[NSFileManager defaultManager] fileExistsAtPath:[path stringByAppendingPathComponent:@".inkscape-mcp-local/setup.conf"]]){self.legacySource=path;self.installButton.title=@"Upgrade existing installation";[self run:@[@"install-inspect",@"--source",path] request:nil];}
     else {self.legacySource=nil;self.installation=path;[[NSUserDefaults standardUserDefaults] setObject:path forKey:@"InstallationDirectory"];[self inspect];}
     [self setPath:self.installation label:self.installationLabel];
@@ -294,7 +316,8 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     return [[NSUserDefaults standardUserDefaults] stringForKey:@"BundledLegacyPackageDirectory"] ?: [[NSBundle mainBundle].bundlePath stringByDeletingLastPathComponent].stringByDeletingLastPathComponent;
 }
 - (void)install:(id)sender {
-    if(self.hasInstallation && self.updateAvailable && !self.configurationChanged && !self.preparation){[self both:sender];return;}
+    if(self.running || self.recoveryRequired || !self.inspected)return;
+    if(self.reviewingUpdate){[self both:sender];return;}
     if(self.preparation){[self run:@[@"install-activate",@"--preparation",self.preparation] request:nil];return;}
     if(!self.workspace || !self.inkscape){[self setPhase:@"failed" message:@"Choose an SVG workspace and Inkscape before installing."];return;}
     NSMutableArray *clients=[NSMutableArray new];if(self.codex.state==NSControlStateValueOn)[clients addObject:@"codex"];if(self.claude.state==NSControlStateValueOn)[clients addObject:@"claude"];
@@ -303,6 +326,19 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
     NSString *package=[resources stringByAppendingPathComponent:@"offline-runtime.tar.gz"];
     if(![[NSFileManager defaultManager] fileExistsAtPath:package])package=[self packageRoot];
     NSMutableDictionary *request=[@{@"package":package,@"instructions":[resources stringByAppendingPathComponent:@"instructions"],@"workspace":self.workspace,@"inkscape":self.inkscape,@"clients":clients,@"install_skills":(self.skills.state==NSControlStateValueOn ? @YES : @NO),@"channel":self.channel.indexOfSelectedItem==0 ? @"stable" : @"prerelease"} mutableCopy];
+    request[@"expect_installed"]=@(self.hasInstallation);
+    if(self.configuring)request[@"configure_only"]=@YES;
+    if(self.hasInstallation){
+        NSMutableArray *connected=[NSMutableArray new];
+        for(NSDictionary *client in self.clientDiscovery){
+            if([client[@"binding"][@"status"] isEqual:@"selected"] && [clients containsObject:client[@"name"]])[connected addObject:client[@"name"]];
+        }
+        request[@"expected_connected"]=connected;
+    }
+    if(self.hasInstallation || self.legacySource){
+        request[@"workspace_changed"]=@(![self.workspace isEqual:self.savedWorkspace]);
+        request[@"inkscape_changed"]=@(![self.inkscape isEqual:self.savedInkscape]);
+    }
     if(self.legacySource)request[@"legacy_source"]=self.legacySource;
     [self run:@[@"install-prepare"] request:request];
 }
@@ -326,7 +362,14 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
 - (void)applyCheck:(NSDictionary *)result error:(NSString *)error generation:(NSUInteger)generation installation:(NSString *)installation channel:(NSInteger)channel {
     if(![self acceptsCheck:generation installation:installation channel:channel])return;
     self.updateAvailable=!error && [result[@"update_available"] boolValue];
-    self.available.stringValue=error ? [NSString stringWithFormat:@"Update check unavailable: %@ Local setup remains available.",error] : self.updateAvailable ? [NSString stringWithFormat:@"Available: %@. %@",result[@"available"][@"distribution"],self.hasInstallation ? @"Choose Review update to see the component plan." : @"Install the bundled version, then review this update."] : @"No newer compatible update on this channel.";
+    if(error)self.available.stringValue=[NSString stringWithFormat:@"Update check unavailable. %@ Local setup remains available.",error];
+    else if(self.updateAvailable){
+        NSString *action=!self.hasInstallation ? @"Install the bundled version, then review this update." : self.repairRequired ? @"Repair the launcher before updating." : self.configurationChanged ? @"Save your changes before updating." : @"Choose Review update to see the component plan.";
+        self.available.stringValue=[NSString stringWithFormat:@"Available from %@. %@",result[@"available"][@"distribution"],action];
+    }else if(result[@"plan"]){
+        NSDictionary *plan=result[@"plan"];
+        self.available.stringValue=[NSString stringWithFormat:@"Runtime — %@\nInstructions — %@",plan[@"runtime"][@"reason"],plan[@"instructions"][@"reason"]];
+    }else self.available.stringValue=@"No newer compatible update on this channel.";
     self.previewChannelButton.hidden=!(error && channel==0 && [error isEqualToString:@"no compatible update release found on the selected channel"]);
     [self refreshControls];
 }
@@ -407,8 +450,33 @@ self.managerPanel=[NSView new];self.managerPanel.translatesAutoresizingMaskIntoC
         });
     });
 }
+- (NSString *)installationReview:(NSDictionary *)result {
+    NSDictionary *next=result[@"installed"];
+    NSMutableString *review=[NSMutableString stringWithString:@"The MCP connection passed."];
+    if([result[@"configure_only"] boolValue]){
+        [review appendFormat:@" Keep runtime %@ and instructions %@.",next[@"runtime_build"],next[@"instructions_version"]];
+        if(![result[@"changes"] count])[review appendString:@" No settings will change."];
+    }else if(self.repairRequired || self.hasInstallation){
+        [review appendFormat:@" Repair from the bundled package in %@? This can install older versions.\nRuntime %@ → %@\nInstructions %@ → %@",self.installation,self.installedComponents[@"runtime_build"] ?: @"unverified",next[@"runtime_build"],self.installedComponents[@"instructions_version"] ?: @"unverified",next[@"instructions_version"]];
+    }else [review appendFormat:@" Install into %@?",self.installation];
+    if([result[@"workspace_changed"] boolValue])[review appendFormat:@"\nFirst workspace → %@",self.workspace];
+    if([result[@"inkscape_changed"] boolValue])[review appendFormat:@"\nInkscape → %@",self.inkscape];
+    for(NSDictionary *action in result[@"recovery_actions"])[review appendFormat:@"\n%@\nConfiguration: %@\nSkill: %@\nPrivate backup: %@",action[@"action"],action[@"config"],action[@"skill"],result[@"backup"]];
+    if([result[@"skipped_skills"] count])[review appendString:@" User-owned skills will be left untouched."];
+    return review;
+}
+- (NSString *)componentReview:(NSDictionary *)plan {
+    NSDictionary *runtime=plan[@"runtime"], *text=plan[@"instructions"];
+    NSString *from=text[@"from"], *to=text[@"to"];
+    if([text[@"changes"] boolValue] && [from isEqual:to]){
+        from=text[@"from_content"];to=text[@"to_content"];
+    }
+    return [NSString stringWithFormat:@"Runtime %@ → %@ (%@)\nInstructions %@ → %@ (%@)",runtime[@"from"],runtime[@"to"],runtime[@"reason"],from,to,text[@"reason"]];
+}
 - (void)run:(NSArray *)arguments request:(NSDictionary *)request {
     if(self.running)return;
+    // A failed activation also consumes the review. Never retry a stale plan.
+    if([arguments containsObject:@"install-activate"])self.preparation=nil;
     BOOL managerOperation=[arguments containsObject:@"manager-online-prepare"] || self.managerPage!=nil || self.startupFailure!=nil;
     [self invalidateCheck];
     NSString *executable=[[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/inkscape-mcp-launcher"];
@@ -464,47 +532,99 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
             [NSApp terminate:nil];return;
         }
         if([arguments containsObject:@"install-inspect"]){[self applyInspection:result];return;}
-        if(result[@"preparation_id"]){self.preparation=result[@"preparation_id"];NSMutableString *review=[NSMutableString stringWithFormat:@"The MCP connection passed. Install into %@?",self.installation];for(NSDictionary *action in result[@"recovery_actions"])[review appendFormat:@"\n%@\nConfiguration: %@\nSkill: %@\nPrivate backup: %@",action[@"action"],action[@"config"],action[@"skill"],result[@"backup"]];if([result[@"skipped_skills"] count])[review appendString:@" User-owned skills will be left untouched."];[self setPhase:@"prepared" message:review];NSAlert *details=[NSAlert new];details.messageText=@"Review installation";details.informativeText=review;[details addButtonWithTitle:@"Continue review"];[details runModal];return;}
+        if(result[@"preparation_id"]){
+            if([result[@"configure_only"] boolValue]!=self.configuring){[self setPhase:@"failed" message:@"The reviewed operation differs from your selection. Check the installation and retry."];return;}
+            self.preparation=result[@"preparation_id"];
+            NSString *review=[self installationReview:result];
+            [self setPhase:@"prepared" message:review];
+            NSAlert *details=[NSAlert new];
+            details.messageText=self.configuring ? @"Review connection changes" : self.repairRequired ? @"Review repair" : @"Review installation";
+            details.informativeText=review;
+            if(self.configuring && [result[@"changes"] count]){
+                NSScrollView *files=[NSScrollView new];files.frame=NSMakeRect(0,0,420,112);files.hasVerticalScroller=YES;
+                NSTextView *paths=[[NSTextView alloc] initWithFrame:files.contentView.bounds];
+                paths.editable=NO;paths.verticallyResizable=YES;paths.autoresizingMask=NSViewWidthSizable;
+                paths.string=[result[@"changes"] componentsJoinedByString:@"\n"];
+                paths.accessibilityLabel=@"Files to change";files.documentView=paths;details.accessoryView=files;
+            }
+            [details addButtonWithTitle:@"Continue review"];[details runModal];return;
+        }
         if([arguments containsObject:@"update"] && [arguments containsObject:@"--check"]){
-            NSDictionary *plan=result[@"plan"];if(![result[@"update_available"] boolValue]){[self setPhase:@"installed" message:@"No newer compatible update is available for these components."];return;}
-            NSAlert *review=[NSAlert new];review.messageText=[NSString stringWithFormat:@"Update to %@?",plan[@"release"]];
-            review.informativeText=[NSString stringWithFormat:@"Runtime: %@ → %@ (%@)\nInstructions: %@ → %@ (%@)\nThe verified release plan will be checked again before changes. Customized skills are merged; conflicts preserve the active installation.",plan[@"runtime"][@"from"],plan[@"runtime"][@"to"],[plan[@"runtime"][@"changes"] boolValue] ? @"changes" : @"kept",plan[@"instructions"][@"from"],plan[@"instructions"][@"to"],[plan[@"instructions"][@"changes"] boolValue] ? @"changes" : @"kept"];
+            if([result[@"bootstrap_damaged"] boolValue]){self.repairRequired=YES;[self setPhase:@"damaged" message:@"Repair the launcher before updating components."];return;}
+            NSDictionary *plan=result[@"plan"];
+            NSString *components=[self componentReview:plan];
+            if(![result[@"update_available"] boolValue]){[self setPhase:@"installed" message:components];return;}
+            NSAlert *review=[NSAlert new];review.messageText=[NSString stringWithFormat:@"Update components from %@?",plan[@"release"]];
+            review.informativeText=[components stringByAppendingString:@"\nThe verified release plan will be checked again before changes. Conflicts preserve the active installation."];
             [review addButtonWithTitle:@"Update now"];[review addButtonWithTitle:@"Cancel"];
             if([review runModal]==NSAlertFirstButtonReturn){NSMutableArray *activate=[arguments mutableCopy];[activate removeObject:@"--check"];[activate addObjectsFromArray:@[@"--release",plan[@"release"],@"--preparation",result[@"review_id"]]];[self run:activate request:nil];}else [self setPhase:@"installed" message:@"Update cancelled. The active components were preserved."];return;
         }
-        NSInteger requestedChannel=self.channel.indexOfSelectedItem;
-        if(result[@"runtime_build"])[self showInstalled:result];
-        if([arguments containsObject:@"--check"])[self.channel selectItemAtIndex:requestedChannel];
-        NSDictionary *available=result[@"available"];if(available)self.available.stringValue=[NSString stringWithFormat:@"Available: %@",available[@"distribution"]];
-        if([arguments containsObject:@"--check"])self.updateAvailable=[result[@"update_available"] boolValue];
-        if([result[@"state"] isEqualToString:@"completed"] && [result[@"changed"] isEqual:@NO]){self.preparation=nil;self.configurationChanged=NO;self.updateAvailable=NO;[self setPhase:@"completed" message:@"This installation is already up to date. No client restart is needed."];}
-        else if([result[@"client_reconnect_required"] boolValue]){self.preparation=nil;self.configurationChanged=NO;self.updateAvailable=NO;[self setPhase:@"completed" message:@"Restart Codex / Claude Code to load the update and its agent skill."];}
-        else if([arguments containsObject:@"--check"])[self setPhase:@"installed" message:[result[@"update_available"] boolValue] ? @"An update is available. Choose Update, or an individual component." : @"No update is available for the selected channel."];
-        else if([arguments containsObject:@"install-recover"]){self.preparation=nil;if([result[@"manager_recovered"] boolValue])self.managerOutcome=@"restored";[self inspect];}
-        else [self setPhase:@"installed" message:@"Ready. Updates run when you choose an action."];
-        NSArray *skipped=result[@"skipped_skills"];if(skipped.count)self.status.stringValue=[self.status.stringValue stringByAppendingString:@" Skipped skills were preserved."];
+        if([arguments containsObject:@"install-recover"]){
+            self.preparation=nil;
+            if([result[@"manager_recovered"] boolValue])self.managerOutcome=@"restored";
+            [self inspect];return;
+        }
+        if([arguments containsObject:@"install-activate"]){
+            BOOL unchanged=[result[@"changed"] isEqual:@NO];
+            if(self.configuring)self.completionMessage=unchanged ? @"No settings changed. No client restart is needed." : @"Connection settings saved. Reconnect the MCP server in your client to load the changes.";
+            else self.completionMessage=unchanged ? @"This installation is already up to date." : @"Installation complete. Reconnect the MCP server in your client.";
+            if([result[@"skill_reload_required"] boolValue])self.completionMessage=[self.completionMessage stringByAppendingString:@" Reload the agent skill."];
+            self.legacySource=nil;
+            // Read the committed settings and registrations, including retained
+            // roots and clients, instead of treating form values as saved.
+            [self inspect];return;
+        }
+        if(result[@"runtime_build"]){
+            [self showInstalled:result];self.updateAvailable=NO;
+            if([result[@"bootstrap_damaged"] boolValue]){
+                self.repairRequired=YES;
+                [self setPhase:@"damaged" message:@"The permanent launcher needs repair. Review the bundled versions before repairing it."];return;
+            }
+            self.available.stringValue=@"Check for updates on the selected channel.";
+        }
+        NSString *message=[result[@"client_reconnect_required"] boolValue] ? @"Reconnect the MCP server in your client to load the update." : @"No client restart is needed.";
+        if([result[@"skill_reload_required"] boolValue])message=[message stringByAppendingString:@" Reload the agent skill."];
+        if([result[@"skipped_skills"] count])message=[message stringByAppendingString:@" Skipped skills were preserved."];
+        [self setPhase:@"completed" message:message];
     });
 }
 - (void)applyInspection:(NSDictionary *)result {
-    [self bindManagerContext];
+    [self bindManagerContext];self.inspected=YES;
+    NSString *completion=self.completionMessage;self.completionMessage=nil;
+    NSInteger requestedChannel=self.channel.indexOfSelectedItem;
     self.installedComponents=result[@"installed"];self.managerRecoveryRequired=[result[@"manager_recovery_required"] boolValue];
     self.hasInstallation=result[@"installed"]!=nil;self.recoveryRequired=[result[@"recovery_required"] boolValue];self.configurationChanged=NO;self.updateAvailable=NO;self.clientDiscovery=result[@"clients"];
+    self.preparation=nil;self.repairRequired=[result[@"state"] isEqual:@"damaged"] && !self.recoveryRequired;
+    self.codex.state=self.hasInstallation ? NSControlStateValueOff : NSControlStateValueOn;
+    self.claude.state=NSControlStateValueOff;
+    for(NSDictionary *client in self.clientDiscovery){
+        if(self.hasInstallation && [client[@"binding"][@"status"] isEqual:@"selected"]){
+            if([client[@"name"] isEqual:@"codex"])self.codex.state=NSControlStateValueOn;
+            if([client[@"name"] isEqual:@"claude"])self.claude.state=NSControlStateValueOn;
+        }
+    }
+    self.skills.state=self.hasInstallation ? NSControlStateValueOff : NSControlStateValueOn;
+    self.skills.title=self.hasInstallation ? @"Add missing agent skill" : @"Install agent skill";
     NSDictionary *installed=result[@"installed"];
-    if(installed)[self showInstalled:installed];
+    if(installed){[self showInstalled:installed];if(completion)[self.channel selectItemAtIndex:requestedChannel];}
     else {self.installed.stringValue=@"No verified runtime installed in this folder.";self.summary.stringValue=[result[@"state"] isEqualToString:@"legacy_found"] ? @"An existing installation is ready to upgrade." : @"Connect your SVG workspace to your AI tools.";}
     [self.candidates removeAllItems];[self.candidates addItemWithTitle:@"New installation"];
     for(NSString *path in result[@"candidates"]){[self.candidates addItemWithTitle:path];self.candidates.lastItem.representedObject=path;if([path isEqualToString:self.legacySource ?: self.installation])[self.candidates selectItem:self.candidates.lastItem];}
     if([result[@"workspace"] isKindOfClass:NSString.class] && ![result[@"workspace"] containsString:@":"]){self.workspace=result[@"workspace"];[self setPath:self.workspace label:self.workspaceLabel];}
-    if([result[@"inkscape"] isKindOfClass:NSString.class]){self.inkscape=result[@"inkscape"];[self setPath:self.inkscape label:self.inkscapeLabel];}
+    else {self.workspace=nil;self.workspaceLabel.stringValue=@"Choose the folder containing your SVG drawings.";self.workspaceLabel.toolTip=nil;}
+    if([result[@"inkscape"] isKindOfClass:NSString.class] && !(self.configuring && [result[@"saved_inkscape_missing"] boolValue])){self.inkscape=result[@"inkscape"];[self setPath:self.inkscape label:self.inkscapeLabel];}
     else {self.inkscape=nil;self.inkscapeLabel.stringValue=@"Inkscape 1.4+ is required. Choose the installed app.";self.inkscapeLabel.toolTip=nil;}
+    self.savedWorkspace=self.workspace;self.savedInkscape=self.inkscape;
     NSString *message=self.hasInstallation ? @"Check for updates, or review changes to your setup." : !self.workspace ? @"Choose an SVG workspace to continue. Installation works offline." : !self.inkscape ? @"Choose Inkscape to continue. Your drawings will stay in their original folder." : @"Review your choices to verify the MCP connection before installing.";
+    if(completion && self.configuring)message=completion;
+    if(self.configuring && !self.inkscape)message=@"The saved Inkscape executable is missing. Choose the installed app to update this connection.";
     if([installed[@"bootstrap_damaged"] boolValue])message=@"The permanent launcher needs repair. Review the bundled installation to restore it.";
     else if(self.recoveryRequired)message=@"An interrupted installation needs recovery. Choose Recover / retry.";
     else if([result[@"state"] isEqualToString:@"damaged"])message=@"This installation could not be verified. Recover it or select another installation in Advanced.";
     else if([result[@"choice_required"] boolValue] && !self.legacySource){message=@"Multiple installations were found. Choose the one to upgrade in Advanced.";self.advancedButton.state=NSControlStateValueOn;self.advancedCard.hidden=NO;}
     if(self.pendingRuntimeWarning){message=self.pendingRuntimeWarning;self.managerWarning=self.pendingRuntimeWarning;self.pendingRuntimeWarning=nil;}
     if([result[@"manager_update_error"] isKindOfClass:NSString.class])message=[NSString stringWithFormat:@"Manager update: %@",result[@"manager_update_error"]];
-    [self setPhase:self.recoveryRequired || [result[@"state"] isEqualToString:@"damaged"] ? @"damaged" : result[@"state"] ?: @"not_installed" message:message];
+    [self setPhase:self.recoveryRequired || [result[@"state"] isEqualToString:@"damaged"] ? @"damaged" : completion && self.configuring ? @"completed" : result[@"state"] ?: @"not_installed" message:message];
     if([result[@"manager_update_recovered"] boolValue])self.managerOutcome=@"restored";
     if(self.startupFailure && [self.managerOutcome isEqual:@"restored"]){self.managerWarning=self.startupFailure;self.startupFailure=nil;}
     if(self.managerRecoveryRequired){self.managerFailure=self.startupFailure ?: result[@"manager_update_error"];self.startupFailure=nil;[self showManagerPage:@"recovery"]; }
@@ -515,7 +635,7 @@ if([result[@"manager_online_prepared"] boolValue]){[self presentManagerReview:re
 - (void)showInstalled:(NSDictionary *)result {
     self.installedComponents=result;
     self.hasInstallation=YES;self.rollbackAvailable=[result[@"rollback_available"] boolValue];
-    self.summary.stringValue=[NSString stringWithFormat:@"Installed · %@",result[@"distribution"] ?: @"Current runtime"];
+    self.summary.stringValue=[NSString stringWithFormat:@"Runtime · %@",self.runtimeOrigin];
     NSString *manager=[[NSBundle mainBundle] objectForInfoDictionaryKey:@"InkscapeMCPBuildID"] ?: @"unknown";
     NSString *managerDistribution=[[NSBundle mainBundle] objectForInfoDictionaryKey:@"InkscapeMCPDistribution"] ?: @"development";
     NSDictionary *signature=result[@"manager_helper_signing"];

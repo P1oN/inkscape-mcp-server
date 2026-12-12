@@ -113,11 +113,40 @@ The app calls fixed CLI commands with JSON results; all download, merge, compati
 transaction and recovery logic stays in Rust. Update failures and reconnect/reload requests
 are displayed in the window. It does not launch Inkscape or restart clients.
 
-Checks use the selected stable/prerelease channel, validated release contracts and actual
-installed component identities. Before installation is complete, they use sealed offline
-runtime/text metadata without requiring settings.json. Numeric release ordering prevents
-an older release being offered over a newer installed distribution. A different unpublished
-build can still be offered when its distribution has no comparable version.
+### Edit an existing connection
+
+On a verified installation, choose the folder, Inkscape app or clients, then use
+**Review changes** and **Save settings**. Manager checks the connection with the selected
+runtime and instructions. The folder picker changes the first workspace root. Additional
+roots retain their order. Already connected clients keep their registrations. Select
+**Add missing agent skill** to add a skill. Unchecking a client leaves it connected.
+Reconnect your MCP client after saving to load the new workspace.
+
+Settings changes preserve the active pair, permanent launcher and component rollback
+history. A changed profile invalidates the reviewed settings. Check the installation and
+review again. If the launcher is damaged, **Review repair** shows the bundled replacement
+versions before **Repair now**. A repair can install older components. Repairing the
+same versions preserves the component rollback record. Rollback stops if restoring a
+previous installation would remove the launcher or undo its executable permissions.
+
+### Choose versions
+
+Discovery considers up to ten pages of 100 releases on the selected channel. Manager
+tries the highest semantic version first, skips incompatible releases and stops on
+invalid update metadata. It compares the runtime's distribution and instruction source
+separately, including when a new distribution reuses an earlier runtime. For example,
+after an instructions-only update to v1.2.0-beta.1 with runtime v1.0.0, a Stable check
+can offer runtime v1.1.0 and keep the newer instructions. The reviewed plan explains
+each component choice. The release pinned by the review cannot authorize a different
+plan. An explicit CLI `--release` can select an older version.
+
+New component transactions record the instruction source alongside their rollback
+backup. For old installations with commit hashes as instruction labels, discovery
+examines up to 16 earlier selections. For ambiguous history or a legacy `bundled`
+label of unknown age, automatic updates keep that component. Select a known version
+with `--release` to replace it. Discovery and downloads release the installation lock. Activation acquires it again and verifies the selection, settings and review
+before writing. Before first installation, checks use bundled metadata.
+
 Manual **Check updates** remains available before installation. A first-launch offer
 explains that the offline installation must be completed before applying an online update.
 **Review update**, **Instructions only** and **Runtime only** show the verified component
@@ -137,9 +166,9 @@ validated staged instruction bundle. A similar path name alone, an unknown basel
 unverified skill is preserved; deselect that client or reconcile its configuration manually.
 Discovered launchers are never executed to establish ownership.
 
-**Review installation** lists a confirmed stale-registration repair and managed-skill
-transfer with its private backup directory. Only **Install now** publishes them. The
-transaction retains the full original config and skill (including baseline/additions), uses
+Review lists a confirmed stale-registration repair and managed-skill transfer with its
+private backup directory. Confirm the reviewed installation, repair or settings change
+to publish it. The transaction retains the full original config and skill (including baseline/additions), uses
 the existing three-way merge/conflict refusal, and rechecks config/whole-skill identities
 and source absence before activation. Later edits or a reappearing source require a new
 review. Interrupted publication restores the old config and skill owner together; unrelated
@@ -149,8 +178,8 @@ settings, environment values, registrations and artwork stay preserved.
 
 MCP startup waits up to two seconds for a brief installation-lock conflict, then reports
 a retryable error if it is still busy; update commands retain immediate lock refusal.
-Updates serialize under an installation lock and download only from the fixed GitHub
-repository through bounded HTTPS and approved redirect hosts. Lengths/SHA-256, archive
+Updates serialize local publication under an installation lock. Downloads use the
+fixed GitHub repository through bounded HTTPS and approved redirect hosts. Lengths/SHA-256, archive
 paths/links/entry/decompression limits, identities, target and interface compatibility are
 checked before selection. Checksums from the same release detect corruption; they are not
 independent publisher authentication. Downloaded setup scripts are never executed.

@@ -1,5 +1,33 @@
 # Agent handoff — current status
 
+## Working copies and Manager updates — 2026-12-12
+
+Headless edits, restore and recovery share a per-document directory lock. Startup
+maintenance skips busy documents. The writer checks the working SVG and journal
+before reporting success. Reconnect all clients after upgrading. Older processes
+do not honor the lock. See [troubleshooting](install/troubleshooting.md).
+
+[Connection changes](install/independent-updates.md#edit-an-existing-connection) use
+the installed pair and preserve component rollback. Explicit repair shows the bundled
+versions. Component updates compare the runtime and instruction origins separately,
+release the installation lock during network access, and recheck the reviewed state
+before publication. New transactions record instruction origins in their backup.
+[Manager discovery](install/manager-self-update.md) checks candidate compatibility
+with the selected and rollback pairs.
+
+Validated on Apple Silicon macOS from a worktree based on `9b04814`. Both Cargo
+graphs passed formatting, Clippy with warnings denied and tests (403 server, 30
+tooling, including hidden AppKit routing, excluding nested child output). All 16 discovery configurations and
+both generated catalogs matched. The ten STDIO suites, live-workflow and isolated
+installer acceptance passed. Separate package builds of the base commit and worktree
+exercised runtime-only, instructions-only and combined updates and rollback against a
+deterministic transport. A controlled two-process preview race kept the applied
+fill in three runs and left every source SVG intact. Installer acceptance covered
+workspace changes on reconnect, missing client CLI, no-op save, launcher permission
+repair and rollback. Native signed Manager restart, interactive Inkscape editing,
+DMG mounting and clean-machine installation remain separate acceptance gates.
+No installed profile, signed app or live session was changed.
+
 ## MCP repository showcase — 2026-11-15
 
 Five real authoring tasks now supply the README cover, workflow diagram, editable-output
