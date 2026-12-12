@@ -8,8 +8,10 @@ before reporting success. Reconnect all clients after upgrading. Older processes
 do not honor the lock. See [troubleshooting](install/troubleshooting.md).
 
 [Connection changes](install/independent-updates.md#edit-an-existing-connection) use
-the installed pair and preserve component rollback. Explicit repair shows the bundled
-versions. Component updates compare the runtime and instruction origins separately,
+the installed pair and preserve component rollback. Repair verifies that pair before
+fixing the launcher or Inkscape path. The [removal review](install/independent-updates.md#remove-a-connection)
+binds the installation, client files and managed skills to a private backup.
+Component updates compare the runtime and instruction origins separately,
 release the installation lock during network access, and recheck the reviewed state
 before publication. New transactions record instruction origins in their backup.
 [Manager discovery](install/manager-self-update.md) checks candidate compatibility
@@ -19,8 +21,8 @@ with the selected and rollback pairs.
 The opening window has 680 × 600 points of content. Private candidates report
 connection updates separately from manual Manager replacement. Double-clicking
 the single app in the [DMG](install/macos-manager-distribution.md) checks both
-Applications folders before a per-user install. **Versions and history** contains
-component identities, saved records and release links. The read-only connection
+Applications folders before a per-user install. **Versions and history** (board 48)
+starts with two versions and expands to component identities. The read-only connection
 check uses an isolated verified Runtime copy. A local signed build is available
 through the private candidate command in [CONTRIBUTING](../CONTRIBUTING.md).
 
@@ -34,7 +36,9 @@ a deterministic transport, and 128 launcher sessions passed. This differs
 from a second-Mac install or an interactive Inkscape GUI test.
 
 Explicit maintenance preserves old previews without hashes. New operations
-bind before/after PNG identities. A bounded cleanup removes those files only
+render the transaction bytes, validate complete bounded PNGs and bind their
+before/after identities. Managed D-Bus edits recheck the selection after preview
+and before dispatch. A bounded cleanup removes those files only
 when their records expire, and skips busy documents. An interruption can leave
 unreferenced files. Never infer ownership from a filename alone.
 

@@ -132,9 +132,13 @@ Reconnect your MCP client after saving to load the new workspace.
 
 Settings changes preserve the active pair, permanent launcher and component rollback
 history. A changed profile invalidates the reviewed settings. Check the installation and
-review again. If the launcher is damaged, **Review repair** shows the bundled replacement
-versions before **Repair now**. A repair can install older components. Repairing the
-same versions preserves the component rollback record. Rollback stops if restoring a
+review again. Use **Check connection…** and **Repair connection…** to inspect a
+problem. If Inkscape moved, select its new location. For a damaged launcher, use
+**Review repair** and check the files before **Repair now**. The current wizard keeps
+the verified Runtime, instructions, workspace, client registrations, skills and rollback
+record. Reconnect missing workspace volumes first. If Manager cannot verify the installed
+pair, it stops. Older installers can still submit an explicit folder change together
+with launcher repair. Rollback stops if restoring a
 previous installation would remove the launcher or undo its executable permissions.
 
 ### Recent saved versions
@@ -229,10 +233,29 @@ backups are retained; automatic cleanup is deferred. Source/configuration/drawin
 Inkscape processes are preserved.
 
 `inkscape-mcp disconnect --client codex` (or `claude`) removes an owned binding without
-requiring runtime helpers. `inkscape-mcp uninstall` disconnects recorded owned clients and
-archives the permanent installation and owned skills beside it. It preserves drawings,
-other bindings and the original source installation. Recovery needs the permanent launcher;
-if it is damaged, restore that executable manually from a matching verified launcher asset.
+requiring runtime helpers.
+
+### Remove a connection
+
+Close MCP connections in your AI clients. You can leave Inkscape open. Choose
+**Versions and history** → **Uninstall…**. Review the affected client settings,
+skills and private backup location. You can also move the running Manager in
+`~/Applications` to the Trash. Cancelling the review leaves the installation alone.
+
+With the v0.1.13 launcher, `inkscape-mcp uninstall --json` only previews removal.
+Check `installation`, `clients`, `client_paths`, `skills`, `archive` and the preserved
+items. When `can_apply` is true, `inkscape-mcp uninstall --preparation ID` accepts
+the exact `review_id`. Use the same installation directory and client profile for
+both calls. Earlier launchers can act on the first call. Check the launcher version first.
+
+Removal moves the installation and unchanged managed skills to a private sibling
+directory and saves the previous client configurations there. Keep this backup private.
+Drawings, unrelated bindings, customized skills and source checkouts stay in place.
+A fresh install leaves a preserved skill alone even at the same installation path.
+Unrecognized files in the installation, including a legacy embedded Manager, block
+removal. A damaged launcher must be repaired first. If removal was interrupted,
+open **Uninstall…** again. A review with `recovery_required` offers only to restore
+the interrupted connection. A subsequent removal needs a new review.
 
 ## Asset production and publication
 

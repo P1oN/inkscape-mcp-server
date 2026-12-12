@@ -19,9 +19,11 @@ have updates, choose which one to review first. Each change needs confirmation.
 manual checks. **Check now**, **Check again** and an explicit channel change
 still work. No background agent is installed.
 
-**Versions and history** shows the installed and available components, saved
-version changes and links to release notes on GitHub. These links open only
-when clicked. **Roll back components…** asks before restoring earlier versions,
+**Versions and history** shows Manager and connection versions, saved changes
+and links to release notes on GitHub. **Show all components** expands the
+installed and available versions. **Uninstall…** opens a
+[removal review](independent-updates.md#remove-a-connection).
+**Restore previous version…** asks before restoring earlier versions,
 which can include client settings and managed skills. **Build IDs & paths**
 opens selectable complete values and the helper signing status. **Copy** copies
 a field's full value. **Copy all details** copies the displayed inventory.
@@ -52,8 +54,9 @@ metadata stops the check.
 Choose **Review Manager update…** to download and verify the candidate. Review lists the
 installed and target Manager/bootstrap identities, exact destination, changed bootstrap files
 and hashes, publisher, and restart requirement. Only **Update Manager and restart** authorizes
-publication. Cancelling keeps the verified stage and leaves installed files unchanged. Manager immediately
-restores the Review action. Another review runs preparation again before asking for consent.
+publication. Cancelling discards the matching verified staged app and leaves installed files
+unchanged. A changed or in-use stage is preserved with a warning. Another review runs
+preparation again before asking for consent.
 Versions and history lists Manager, runtime, instruction content and permanent launcher
 separately. Full paths, revisions and hashes are available in **View exact file changes**,
 a scrollable view separate from the main confirmation. Preparation, handoff, permissions,
