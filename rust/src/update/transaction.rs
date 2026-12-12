@@ -45,7 +45,7 @@ fn move_path(source: &Path, target: &Path) -> Result<()> {
     sync_dir(source.parent().unwrap())?;
     sync_dir(target.parent().unwrap())
 }
-fn record_name(pair: &Pair) -> String {
+pub(super) fn record_name(pair: &Pair) -> String {
     FileIdentity::of(&serde_json::to_vec(pair).unwrap()).sha256
 }
 
@@ -99,13 +99,13 @@ pub(super) fn instruction_release(root: &Path, before: &Selector) -> Result<Opti
 // published history can reference these transaction-local instruction origins.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InstructionReleases {
+pub(super) struct InstructionReleases {
     format: u32,
     transaction: String,
     before_pair: String,
     after_pair: String,
-    before: Option<String>,
-    after: Option<String>,
+    pub(super) before: Option<String>,
+    pub(super) after: Option<String>,
 }
 
 fn recorded_instruction_releases(
@@ -139,8 +139,11 @@ fn read_instruction_releases(
     if !path.try_exists().map_err(|e| e.to_string())? && !path.is_symlink() {
         return Ok(None);
     }
-    let sources: InstructionReleases =
-        serde_json::from_slice(&read(&path, 4096)?).map_err(|e| e.to_string())?;
+    instruction_origins(journal, &read(&path, 4096)?).map(Some)
+}
+
+pub(super) fn instruction_origins(journal: &Journal, bytes: &[u8]) -> Result<InstructionReleases> {
+    let sources: InstructionReleases = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if sources.format != FORMAT
         || sources.transaction != journal.id
         || sources.before_pair != record_name(&journal.before.current)
@@ -153,7 +156,7 @@ fn read_instruction_releases(
     {
         return Err("instruction origins do not match the selected update".into());
     }
-    Ok(Some(sources))
+    Ok(sources)
 }
 
 fn save_instruction_releases(

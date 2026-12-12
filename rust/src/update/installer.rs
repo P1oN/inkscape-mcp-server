@@ -15,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod history;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -297,10 +299,18 @@ pub(super) fn manager_recovery_complete(root: &Path) -> bool {
     ) else {
         return false;
     };
-    if let Ok(committed) = super::storage::json::<Value>(&root.join("manager-last.json"))
-        && committed["id"] == receipt["preparation_id"]
-    {
-        return false;
+    let last = root.join("manager-last.json");
+    if present(&last) {
+        // An unreadable commit cannot establish that an older recovery still applies.
+        let Some((bytes, _)) = history::record(&last, 2 * 1024 * 1024) else {
+            return false;
+        };
+        let Ok(committed) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        if committed["id"] == receipt["preparation_id"] {
+            return false;
+        }
     }
     receipt["state"] == "recovered"
         && receipt["preparation_id"].as_str().is_some()
@@ -343,6 +353,7 @@ pub fn inspect(root: &Path) -> Result<Value> {
     }
     result["manager_update_recovered"] = json!(manager_recovery_complete(root));
     let mut configured_engine = None;
+    let mut selection = None;
     if present(&root.join("active.json")) {
         match selector(root).and_then(|s| {
             let settings: Settings = super::storage::json(&root.join("settings.json"))?;
@@ -353,6 +364,7 @@ pub fn inspect(root: &Path) -> Result<Value> {
             Ok(selected) => {
                 result["state"] = json!("installed");
                 result["installed"] = installation_report(root, &selected);
+                selection = Some(selected);
                 if result["installed"]["bootstrap_damaged"] == true {
                     result["state"] = json!("damaged");
                 }
@@ -377,6 +389,11 @@ pub fn inspect(root: &Path) -> Result<Value> {
     } else if !candidates.is_empty() {
         result["state"] = json!("legacy_found");
     }
+    result["update_history"] = if result["recovery_required"] == true {
+        json!([])
+    } else {
+        history::recent(root, selection.as_ref())
+    };
     result["inkscape"] = json!(configured_engine.or_else(|| {
         [
             "/Applications/Inkscape.app/Contents/MacOS/inkscape",
@@ -1757,7 +1774,7 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&settings).unwrap(), missing);
     }
-    fn journal() -> (tempfile::TempDir, PathBuf, Prepared, PathBuf) {
+    pub(super) fn journal() -> (tempfile::TempDir, PathBuf, Prepared, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("install");
         mkdir(&root.join("backups/checkpoint")).unwrap();

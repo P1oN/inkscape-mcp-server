@@ -139,6 +139,28 @@ fn acknowledged(root: &Path, review: &str) -> bool {
         .and_then(|p| serde_json::to_vec(&p).ok())
         .is_some_and(|bytes| FileIdentity::of(&bytes).sha256 == review)
 }
+/// Read only the committed online update's identities. Never open a path from
+/// an old plan or inspect a different profile to reconstruct its prior version.
+pub(super) fn saved_update(root: &Path, bytes: &[u8]) -> Option<(String, String)> {
+    let plan: Plan = serde_json::from_slice(bytes).ok()?;
+    plan_parent(&plan).ok()?;
+    let online = plan.online?;
+    let before = plan.before?.remove(release::EXECUTABLE)?;
+    before.validate(128 * 1024 * 1024).ok()?;
+    online.manifest.validate().ok()?;
+    if uuid::Uuid::parse_str(&plan.id).is_err()
+        || plan.target != plan.source
+        || plan.after != online.manifest.files
+        || !matches!(online.channel.as_str(), "stable" | "prerelease")
+        || online.observations.len() != 3
+        || ["active.json", "settings.json", "manager-last.json"]
+            .iter()
+            .any(|name| !online.observations.contains_key(&root.join(name)))
+    {
+        return None;
+    }
+    Some((before.sha256, online.manifest.tag))
+}
 fn actor_supports(pair: &super::install::Pair) -> bool {
     pair.runtime.format == FORMAT
         && pair.instructions.format == FORMAT
@@ -728,8 +750,7 @@ fn idle_except(target: &Path, allowed_pid: Option<i32>) -> Result<()> {
         Err("Manager relocation requires macOS".into())
     }
 }
-fn load(root: &Path, name: &str) -> Result<Plan> {
-    let plan: Plan = json(&root.join(name))?;
+fn plan_parent(plan: &Plan) -> Result<PathBuf> {
     let parent = if plan.online.is_some() {
         plan.target
             .parent()
@@ -747,6 +768,11 @@ fn load(root: &Path, name: &str) -> Result<Plan> {
     {
         return Err("invalid Manager relocation journal".into());
     }
+    Ok(parent)
+}
+fn load(root: &Path, name: &str) -> Result<Plan> {
+    let plan: Plan = json(&root.join(name))?;
+    let parent = plan_parent(&plan)?;
     for files in [&plan.after].into_iter().chain(plan.before.as_ref()) {
         if files.len() > 50000
             || files.iter().any(|(name, id)| {
@@ -1190,6 +1216,35 @@ mod tests {
         });
         write_json(&root.join("manager-journal.json"), &plan).unwrap();
         (temp, root, plan)
+    }
+    #[test]
+    fn saved_update_requires_an_online_commit_bound_to_this_installation() {
+        let (_temp, root, mut plan) = coordinated_fixture();
+        let previous = FileIdentity::of(b"earlier Manager");
+        plan.id = uuid::Uuid::new_v4().to_string();
+        plan.target = parent().unwrap().join(APP);
+        plan.stage = parent()
+            .unwrap()
+            .join(format!(".inkscape-mcp-manager-stage-{}.app", plan.id));
+        plan.backup = parent()
+            .unwrap()
+            .join(format!(".inkscape-mcp-manager-backup-{}.app", plan.id));
+        plan.source = plan.target.clone();
+        plan.before = Some(BTreeMap::from([(
+            release::EXECUTABLE.into(),
+            previous.clone(),
+        )]));
+        plan.after = plan.online.as_ref().unwrap().manifest.files.clone();
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(
+            saved_update(&root, &bytes),
+            Some((previous.sha256, "v2.0.0".into()))
+        );
+        assert!(saved_update(&root.join("other"), &bytes).is_none());
+        plan.online.as_mut().unwrap().manifest.publisher = "wrong".into();
+        assert!(saved_update(&root, &serde_json::to_vec(&plan).unwrap()).is_none());
+        plan.online = None;
+        assert!(saved_update(&root, &serde_json::to_vec(&plan).unwrap()).is_none());
     }
     #[test]
     fn restored_outcome_is_durable_before_journal_retirement_and_retryable() {

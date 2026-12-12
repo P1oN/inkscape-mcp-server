@@ -129,6 +129,26 @@ versions before **Repair now**. A repair can install older components. Repairing
 same versions preserves the component rollback record. Rollback stops if restoring a
 previous installation would remove the launcher or undo its executable permissions.
 
+### Recent saved versions
+
+`install-inspect` includes `update_history` for the selected installation. Each row
+names the `component` (Runtime, Instructions or Manager), its `from` and `to` labels
+and a `when` value in Unix seconds. The `time_source` is `record_modified`. This is
+the saved file's modification time. The records do not store exact activation
+times, and restoring a backup can change the displayed date.
+
+Inspection follows up to four saved selections from the current pair, including
+a matching wizard installation, and checks the last committed online Manager
+update. Unchanged components are omitted. A short identifier can stand in for an
+unknown release. The earlier Manager is identified by the first eight hexadecimal
+digits of its executable's SHA-256 digest.
+
+These records can be overwritten when a pair is selected again. Rollbacks can
+therefore shorten the list. The reader stops at a repeated or unverifiable link
+and reads less than 2 MiB of additional local data. Missing or unsafe records
+can leave gaps. Pending recovery returns an empty list. Inspection never repairs
+records or runs an earlier version.
+
 ### Choose versions
 
 Discovery considers up to ten pages of 100 releases on the selected channel. Manager
