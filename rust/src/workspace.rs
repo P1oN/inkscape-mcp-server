@@ -38,6 +38,21 @@ pub struct Workspace {
     pub max_output: usize,
 }
 
+/// Only a directory sync failure can leave our replacement at its final name.
+pub(crate) enum PublishError {
+    BeforeRename(String),
+    DirectorySync(File),
+}
+
+impl PublishError {
+    fn message(self) -> String {
+        match self {
+            Self::BeforeRename(message) => message,
+            Self::DirectorySync(_) => "directory sync failed".into(),
+        }
+    }
+}
+
 fn limit(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -603,6 +618,15 @@ impl Workspace {
     }
 
     pub fn write_new(&self, index: usize, relative: &Path, bytes: &[u8]) -> Result<(), String> {
+        self.write_new_tracked(index, relative, bytes).map(drop)
+    }
+
+    pub(crate) fn write_new_tracked(
+        &self,
+        index: usize,
+        relative: &Path,
+        bytes: &[u8],
+    ) -> Result<File, String> {
         let (parent, name) = self.parent(index, relative, true)?;
         let mut handle = open_at(
             &parent,
@@ -615,26 +639,25 @@ impl Workspace {
             // Remove a failed exclusive creation only if the name still refers
             // to the newly opened inode. Never follow or remove a replaced link.
             if let Ok(owned) = handle.metadata() {
-                let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // SAFETY: live descriptor/name; stat read only on successful initialization.
-                let status = unsafe {
-                    libc::fstatat(
-                        parent.as_raw_fd(),
-                        name.as_ptr(),
-                        current.as_mut_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                };
-                if status == 0 {
-                    let current = unsafe { current.assume_init() };
-                    if owned.ino() == current.st_ino && owned.dev() == current.st_dev as u64 {
-                        unsafe {
-                            libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0);
-                        }
-                    }
-                }
+                let _ = Self::regular_at(&parent, &name, true, Some(&owned));
             }
             return Err("write failed".into());
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn check_written(
+        &self,
+        index: usize,
+        relative: &Path,
+        expected: &Metadata,
+        remove: bool,
+    ) -> Result<(), String> {
+        let (parent, name) = self.parent(index, relative, false)?;
+        Self::regular_at(&parent, &name, remove, Some(expected))?
+            .ok_or("published file changed")?;
+        if remove {
+            parent.sync_all().map_err(|_| "directory sync failed")?;
         }
         Ok(())
     }
@@ -687,7 +710,17 @@ impl Workspace {
     }
 
     pub fn atomic_write(&self, index: usize, relative: &Path, bytes: &[u8]) -> Result<(), String> {
-        self.atomic_write_mode(index, relative, bytes, 0o600)
+        self.atomic_write_checked(index, relative, bytes, || Ok(()))
+            .map_err(PublishError::message)
+    }
+    pub(crate) fn atomic_write_checked(
+        &self,
+        index: usize,
+        relative: &Path,
+        bytes: &[u8],
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), PublishError> {
+        self.atomic_write_mode(index, relative, bytes, 0o600, verify)
     }
     /// Fixed internal wrapper publication: set mode on the minted inode before rename.
     pub fn atomic_write_executable(
@@ -696,7 +729,8 @@ impl Workspace {
         relative: &Path,
         bytes: &[u8],
     ) -> Result<(), String> {
-        self.atomic_write_mode(index, relative, bytes, 0o700)
+        self.atomic_write_mode(index, relative, bytes, 0o700, || Ok(()))
+            .map_err(PublishError::message)
     }
     fn atomic_write_mode(
         &self,
@@ -704,15 +738,18 @@ impl Workspace {
         relative: &Path,
         bytes: &[u8],
         mode: libc::mode_t,
-    ) -> Result<(), String> {
-        let (parent, name) = self.parent(index, relative, true)?;
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), PublishError> {
+        use PublishError::BeforeRename;
+        let (parent, name) = self.parent(index, relative, true).map_err(BeforeRename)?;
         let temporary = CString::new(format!(".tmp-{}", uuid::Uuid::new_v4().simple())).unwrap();
         let mut handle = open_at(
             &parent,
             &temporary,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
             0o600,
-        )?;
+        )
+        .map_err(BeforeRename)?;
         let result = (|| {
             // SAFETY: this is our exclusive new staging inode, never a reopened destination.
             if mode == 0o700 && unsafe { libc::fchmod(handle.as_raw_fd(), mode) } != 0 {
@@ -720,12 +757,17 @@ impl Workspace {
             }
             handle.write_all(bytes).and_then(|_| handle.sync_all())
         })();
-        if result.is_err() {
-            // SAFETY: valid live directory descriptor and NUL-terminated generated name.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0);
+        let discard = || {
+            if let Ok(meta) = handle.metadata() {
+                let _ = Self::regular_at(&parent, &temporary, true, Some(&meta));
             }
-            return Err("write failed".into());
+        };
+        if let Err(error) = result
+            .map_err(|_| "write failed".to_string())
+            .and_then(|()| verify())
+        {
+            discard();
+            return Err(BeforeRename(error));
         }
         // SAFETY: both names are relative to the same pinned directory descriptor.
         let status = unsafe {
@@ -737,15 +779,12 @@ impl Workspace {
             )
         };
         if status != 0 {
-            // SAFETY: only the generated temporary name in the pinned directory is removed.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0);
-            }
-            return Err("atomic replacement failed".into());
+            discard();
+            return Err(BeforeRename("atomic replacement failed".into()));
         }
         parent
             .sync_all()
-            .map_err(|_| "directory sync failed".into())
+            .map_err(|_| PublishError::DirectorySync(handle))
     }
 
     fn parent(

@@ -217,8 +217,10 @@ fn publish_snapshot(
     plan: SnapshotPlan,
     bytes: &[u8],
 ) -> Result<Value, String> {
+    use crate::workspace::PublishError;
     let entry = lock.entry;
-    lock.verify(&registry.workspace)?;
+    let ws = &registry.workspace;
+    lock.verify(ws)?;
     let SnapshotPlan {
         info,
         path,
@@ -226,35 +228,63 @@ fn publish_snapshot(
         encoded,
     } = plan;
     let index = entry.directory().join("snapshots/index.json");
-    registry.workspace.write_new(entry.root, &path, bytes)?;
-    if let Err(error) = registry
-        .workspace
-        .atomic_write(entry.root, &index, &encoded)
-    {
-        // An fsync error can follow a successful rename. Restore the index before
-        // deleting its new SVG; otherwise it might retain a dangling snapshot link.
-        let rollback = match old_index {
-            Some(bytes) => registry.workspace.atomic_write(entry.root, &index, &bytes),
-            None => registry
-                .workspace
-                .read_optional(entry.root, &index, registry.workspace.max_output)
-                .and_then(|current| {
-                    if current.is_some() {
-                        registry.workspace.remove_file(entry.root, &index)
-                    } else {
-                        Ok(())
-                    }
-                }),
-        };
-        if rollback.is_ok() {
-            let _ = registry.workspace.remove_file(entry.root, &path);
-            return Err(error);
+    let svg = ws.write_new_tracked(entry.root, &path, bytes)?;
+    let owned = svg.metadata().map_err(|_| "snapshot unavailable")?;
+    // A legacy server can prune while either file is being staged. Check after
+    // both writes, as close to rename as possible. Only cooperating writers lock.
+    let verify_index = |expected: Option<&[u8]>| {
+        if ws
+            .read_optional(entry.root, &index, ws.max_output)?
+            .as_deref()
+            != expected
+        {
+            return Err("snapshot index changed during staging; retry the edit".into());
         }
-        return Err(
-            "snapshot index persistence failed; snapshot bytes retained for recovery".into(),
-        );
+        lock.verify(ws)
+    };
+    let error = match ws.atomic_write_checked(entry.root, &index, &encoded, || {
+        ws.check_written(entry.root, &path, &owned, false)?;
+        verify_index(old_index.as_deref())
+    }) {
+        Ok(()) => return Ok(info),
+        Err(PublishError::BeforeRename(error)) => error,
+        Err(PublishError::DirectorySync(published)) => {
+            // Roll back only our own rename. If the index changed again, keep
+            // both files rather than overwriting the other writer's update.
+            let verify = |remove| {
+                verify_index(Some(&encoded))?;
+                let meta = published.metadata().map_err(|_| "index unavailable")?;
+                ws.check_written(entry.root, &index, &meta, remove)
+            };
+            let restored = match old_index {
+                Some(previous) => ws
+                    .atomic_write_checked(entry.root, &index, &previous, || verify(false))
+                    .is_ok(),
+                None => verify(true).is_ok(),
+            };
+            if !restored {
+                return Err(
+                    "snapshot index persistence failed; snapshot bytes retained for recovery"
+                        .into(),
+                );
+            }
+            "directory sync failed".into()
+        }
+    };
+    // Refuse cleanup if a replacement index could still refer to this name.
+    if let Some(name) = info["file"].as_str()
+        && list_snapshots(registry, entry).is_ok_and(|rows| {
+            rows.iter().all(|row| {
+                row["file"]
+                    .as_str()
+                    .is_some_and(|file| !file.eq_ignore_ascii_case(name))
+            })
+        })
+        && lock.verify(ws).is_ok()
+    {
+        let _ = ws.check_written(entry.root, &path, &owned, true);
     }
-    Ok(info)
+    Err(error)
 }
 
 /// Staged operations that can run a fixed CLI retain the pre-dispatch audit gate.
@@ -370,19 +400,7 @@ where
         }
     })?;
     let plan = match prepared {
-        Some(plan) => {
-            // The renderer ran outside our process. Never resurrect a snapshot
-            // pruned by an older server that does not honor the document lock.
-            let path = entry.directory().join("snapshots/index.json");
-            if registry
-                .workspace
-                .read_optional(entry.root, &path, registry.workspace.max_output)?
-                != plan.old_index
-            {
-                return Err("snapshot index changed during staging; retry the edit".into());
-            }
-            plan
-        }
+        Some(plan) => plan,
         None => {
             let plan = prepare()?;
             persist(registry, entry, &record)?;
@@ -861,6 +879,40 @@ mod tests {
             crate::recovery::recover_document(&registry, &lock).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn publication_refuses_a_snapshot_plan_superseded_by_another_writer() {
+        for existing in [false, true] {
+            let (_dir, registry, id, original) = fixture();
+            let ws = &registry.workspace;
+            let entry = &registry.entries[&id];
+            let lock = entry.lock(ws).unwrap();
+            if existing {
+                snapshot_locked(&registry, &lock, None, None).unwrap();
+            }
+            let plan = prepare_snapshot(&registry, entry, None, None, original.len()).unwrap();
+            let index = entry.directory().join("snapshots/index.json");
+            let replacement = br#"{"snapshots":[]}"#;
+            ws.atomic_write(entry.root, &index, replacement).unwrap();
+            let files = || {
+                let mut names = ws
+                    .directory_entries(entry.root, index.parent().unwrap())
+                    .unwrap();
+                names.sort_unstable();
+                names
+            };
+            let before = files();
+
+            let result = publish_snapshot(&registry, &lock, plan, &original);
+            assert!(result.unwrap_err().contains("index changed"));
+            assert_eq!(ws.read(entry.root, &index, 1024).unwrap(), replacement);
+            assert_eq!(files(), before);
+            assert_eq!(
+                ws.read(entry.root, &entry.working(), 1024).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]
