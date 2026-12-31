@@ -758,13 +758,13 @@ fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
             );
         }
         assert_eq!(selector(&f.root).unwrap(), partial);
-        let apply = |component, checked: &Value| {
+        let apply = |component, channel: &str, checked: &Value| {
             manager::update_reviewed(
                 &f.root,
                 &StopAtDownload(&network),
                 component,
                 false,
-                Some("stable"),
+                Some(channel),
                 Some(&stable.tag),
                 27,
                 checked["review_id"].as_str(),
@@ -793,9 +793,18 @@ fn mixed_components_keep_the_newer_one_and_offer_the_other_on_stable() {
         if origin == "local-candidate" {
             assert_eq!(reviewed["plan"][skipped]["manual_update"], true);
         }
-        assert!(apply(Component::Both, &automatic).ends_with(asset(behind)));
-        assert!(apply(ahead, &explicit).ends_with(asset(ahead)));
-        assert!(apply(ahead, &automatic).contains("reviewed update changed"));
+        assert!(apply(Component::Both, "stable", &automatic).ends_with(asset(behind)));
+        assert!(apply(ahead, "stable", &explicit).ends_with(asset(ahead)));
+        // Even when both channels offer the same release and only one component
+        // would change, changing the review scope must stop before downloading.
+        for (component, channel) in [
+            (ahead, "stable"),
+            (behind, "stable"),
+            (Component::Both, "prerelease"),
+        ] {
+            assert!(apply(component, channel, &automatic).contains("reviewed update changed"));
+        }
+        assert_eq!(selector(&f.root).unwrap(), partial);
         // The Manager pins a reviewed automatic offer. Its --release must
         // not turn a skipped component into an explicit downgrade.
         let pinned = manager::update_reviewed(
