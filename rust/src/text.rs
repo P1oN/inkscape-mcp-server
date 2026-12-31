@@ -240,6 +240,27 @@ pub fn apply(registry: &Registry, tool: &str, args: &Value) -> Result<Value, Str
 mod tests {
     use super::*;
     #[test]
+    fn set_font_overrides_stylesheet_even_if_presentation_attribute_matches() {
+        let mut document = crate::xml::parse(
+            br#"<svg><style>text{font-size:30px}</style><text id="t" font-size="12px">A</text></svg>"#,
+            4096,
+        ).unwrap();
+        let edit = Mutation::build("set_font", &json!({"object_ids":["t"],"size":"12px"})).unwrap();
+        edit.mutate(&mut document).unwrap();
+        let root = document.get_root_element().unwrap();
+        let children = root.get_child_elements();
+        assert_eq!(inspect::text(&children[0]), "text{font-size:30px}");
+        assert_eq!(
+            children[1].get_property_no_ns("style").as_deref(),
+            Some("font-size:12px")
+        );
+        assert!(children[1].get_property_no_ns("font-size").is_none());
+        let after = crate::xml::serialize(&document);
+        edit.mutate(&mut document).unwrap();
+        assert_eq!(crate::xml::serialize(&document), after);
+    }
+
+    #[test]
     fn literal_replacement_preserves_sibling_tail_and_empty_run() {
         let mut document = crate::xml::parse(
             br#"<svg><text id="t">before<tspan id="s">old</tspan>after</text></svg>"#,

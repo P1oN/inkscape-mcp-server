@@ -234,6 +234,27 @@ fn set_property(
     value: &str,
     compare_color: bool,
 ) -> Result<(), String> {
+    update_property(node, property, value, |current| {
+        if compare_color {
+            color_key(current) == color_key(value)
+        } else {
+            current == value
+        }
+    })
+}
+
+/// An equal presentation attribute can still lose to a stylesheet rule.
+/// Callers such as set_font explicitly require an inline declaration.
+pub(crate) fn write_property(node: &mut Node, property: &str, value: &str) -> Result<(), String> {
+    update_property(node, property, value, |_| false)
+}
+
+fn update_property(
+    node: &mut Node,
+    property: &str,
+    value: &str,
+    already_set: impl FnOnce(&str) -> bool,
+) -> Result<(), String> {
     let mut raw = node.get_property_no_ns("style").unwrap_or_default();
     let properties = inline(&raw)?;
     let declaration = properties.get(property);
@@ -241,13 +262,7 @@ fn set_property(
     let current = declaration
         .map(|d| &raw[d.value.clone()])
         .or(attribute.as_deref());
-    if current.is_some_and(|current| {
-        if compare_color {
-            color_key(current) == color_key(value)
-        } else {
-            current == value
-        }
-    }) {
+    if current.is_some_and(already_set) {
         return Ok(());
     }
     if let Some(d) = declaration {
@@ -267,10 +282,6 @@ fn set_property(
             .map_err(|_| "style edit failed")?;
     }
     Ok(())
-}
-
-pub(crate) fn write_property(node: &mut Node, property: &str, value: &str) -> Result<(), String> {
-    set_property(node, property, value, false)
 }
 
 pub struct Mutation {
