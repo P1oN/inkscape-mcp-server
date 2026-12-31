@@ -1,10 +1,6 @@
 //! Bounded numeric transforms prepend in parent space without baking geometry.
-use crate::{
-    arguments,
-    document::{Registry, elements},
-    style, transaction,
-};
-use libxml::tree::{Document, Node};
+use crate::{arguments, document::Registry, object_index::ObjectIndex, style, transaction};
+use libxml::tree::Document;
 use serde_json::{Value, json};
 pub fn number(value: f64) -> Result<String, String> {
     if !value.is_finite() {
@@ -24,16 +20,6 @@ fn finite(key: &str, value: f64) -> Result<(), String> {
     } else {
         Err(format!("{key} must be finite"))
     }
-}
-fn target(document: &Document, id: &str) -> Result<Node, String> {
-    elements(
-        document
-            .get_root_element()
-            .ok_or("document could not be parsed safely")?,
-    )
-    .into_iter()
-    .find(|node| node.get_property_no_ns("id").as_deref() == Some(id))
-    .ok_or_else(|| "object id not found in document".into())
 }
 pub struct Mutation {
     id: String,
@@ -70,6 +56,10 @@ impl Mutation {
         })
     }
     pub fn mutate(&self, document: &mut Document) -> Result<String, String> {
+        self.mutate_indexed(&ObjectIndex::new(document, Some(&self.id))?)
+    }
+
+    pub(crate) fn mutate_indexed(&self, index: &ObjectIndex) -> Result<String, String> {
         let a = self.values[0].ok_or("missing numeric value")?;
         let (transform, summary) = match self.tool.as_str() {
             "move_object" => {
@@ -105,7 +95,7 @@ impl Mutation {
                 if self.values[1].is_some() != self.values[2].is_some() {
                     return Err("rotation centre requires both cx and cy".into());
                 }
-                target(document, &self.id)?;
+                index.get(&self.id)?;
                 let a = number(a)?;
                 if let (Some(x), Some(y)) = (self.values[1], self.values[2]) {
                     finite("cx", x)?;
@@ -130,7 +120,7 @@ impl Mutation {
                 }
             }
         };
-        let mut target = target(document, &self.id)?;
+        let mut target = index.get(&self.id)?;
         let existing = target.get_property_no_ns("transform").unwrap_or_default();
         let combined = if existing.is_empty() {
             transform

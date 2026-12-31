@@ -1,9 +1,6 @@
 //! Native style kernel; validation is eager and mutation stays in the shared transaction.
 
-use crate::{
-    document::{Registry, elements},
-    transaction,
-};
+use crate::{document::Registry, object_index::ObjectIndex, transaction};
 use indexmap::IndexMap;
 use libxml::tree::{Document, Node};
 use regex::Regex;
@@ -258,23 +255,21 @@ impl Mutation {
     }
 
     pub fn mutate(&self, document: &mut Document) -> Result<String, String> {
+        let only = match self.ids.as_slice() {
+            [id] => Some(id.as_str()),
+            _ => None,
+        };
+        self.mutate_indexed(&ObjectIndex::new(document, only)?)
+    }
+
+    pub(crate) fn mutate_indexed(&self, index: &ObjectIndex) -> Result<String, String> {
         if self.ids.is_empty() {
             return Err("no target object ids supplied".into());
         }
-        let root = document
-            .get_root_element()
-            .ok_or("document could not be parsed safely")?;
-        let nodes = elements(root);
         let mut targets = self
             .ids
             .iter()
-            .map(|id| {
-                nodes
-                    .iter()
-                    .find(|n| n.get_property_no_ns("id").as_ref() == Some(id))
-                    .cloned()
-                    .ok_or("object id not found in document".to_string())
-            })
+            .map(|id| index.get(id))
             .collect::<Result<Vec<_>, _>>()?;
         for target in &mut targets {
             for (name, value, compare) in &self.properties {

@@ -88,6 +88,7 @@ mod live_sync;
 #[allow(dead_code)]
 mod live_transport;
 mod live_view;
+mod object_index;
 mod optimization_analysis;
 mod optimize;
 mod paths;
