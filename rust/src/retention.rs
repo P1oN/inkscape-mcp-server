@@ -532,7 +532,7 @@ fn sweep_at(registry: &Registry, now: f64) -> Value {
             let entry = Entry {
                 id,
                 root,
-                source: String::new(),
+                source: crate::document::DocumentSource::Unregistered,
                 opened_at: String::new(),
             };
             // A new document may still be registering its first snapshot. Do not
@@ -595,7 +595,10 @@ mod tests {
             },
             entries: indexmap::IndexMap::new(),
         };
-        let entry = Entry::new(0, "prior.svg".into());
+        let entry = Entry::new(
+            0,
+            crate::document::DocumentSource::WorkspaceFile("prior.svg".into()),
+        );
         let directory = entry.directory();
         for name in ["original.svg", "working/document.svg"] {
             registry

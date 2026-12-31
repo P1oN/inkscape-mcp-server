@@ -411,7 +411,7 @@ mod tests {
             let entry = Entry {
                 id: directories[0].0.clone(),
                 root: 0,
-                source: String::new(),
+                source: crate::document::DocumentSource::Unregistered,
                 opened_at: String::new(),
             };
             let result = retention::sweep(&registry);

@@ -508,7 +508,7 @@ pub(crate) fn run_actions(
     let prepared = crate::engine_input::prepare(
         &registry.workspace,
         entry.root,
-        Path::new(&entry.source),
+        entry.source.origin(),
         &input,
     )?;
     stage.write_new(0, Path::new("input.svg"), &prepared.bytes)?;

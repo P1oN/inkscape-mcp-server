@@ -103,7 +103,7 @@ mod tests {
         let entry = Entry {
             id: "d_12345678".into(),
             root: 0,
-            source: "fixture.svg".into(),
+            source: crate::document::DocumentSource::WorkspaceFile("fixture.svg".into()),
             opened_at: "test".into(),
         };
         let mut registry = Registry {
