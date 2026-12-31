@@ -114,7 +114,7 @@ impl Mutation {
         for (from, to) in &self.pairs {
             let from = style::color_key(from);
             for node in &mut selected {
-                let decls = style::declarations(node);
+                let decls = style::declarations(node)?;
                 for prop in PROPERTIES {
                     if let Some(current) = decls.get(prop)
                         && style::color_key(current) == from

@@ -3,52 +3,21 @@ use crate::document::elements;
 use libxml::tree::{Node, NodeType};
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
-static REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"url\(\s*['"]?#([^'")\s]+)['"]?\s*\)"#).unwrap());
 static NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-?\d+\.\d+(?:[eE][-+]?\d+)?").unwrap());
-pub(crate) fn references(root: Node) -> HashSet<String> {
-    let nodes = elements(root);
+pub(crate) fn references(root: Node) -> Result<HashSet<String>, String> {
     let mut refs = HashSet::new();
-    for node in &nodes {
-        if let Some(href) = node
-            .get_property_ns("href", "http://www.w3.org/1999/xlink")
-            .filter(|s| !s.is_empty())
-            .or_else(|| node.get_property_no_ns("href"))
-            && let Some(id) = href
-                .strip_prefix('#')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            refs.insert(id.to_owned());
-        }
-        for attr in [
-            "fill",
-            "stroke",
-            "mask",
-            "clip-path",
-            "filter",
-            "style",
-            "marker-start",
-            "marker-mid",
-            "marker-end",
-        ] {
-            if let Some(v) = node.get_property_no_ns(attr) {
-                for c in REF.captures_iter(&v) {
-                    refs.insert(c[1].trim().to_owned());
-                }
-            }
-        }
+    for node in elements(root) {
+        refs.extend(crate::identity::references(&node)?);
     }
-    refs
+    Ok(refs)
 }
 pub fn counts(root: Node) -> [usize; 5] {
-    counts_with(root, 2, &HashSet::new())
+    // No cleanup advice if the reference inventory is incomplete.
+    references(root.clone()).map_or([0; 5], |refs| counts_with(root, 2, &refs))
 }
-pub(crate) fn counts_with(root: Node, precision: usize, keep: &HashSet<String>) -> [usize; 5] {
+pub(crate) fn counts_with(root: Node, precision: usize, refs: &HashSet<String>) -> [usize; 5] {
     let nodes = elements(root.clone());
-    let mut refs = references(root.clone());
-    refs.extend(keep.iter().cloned());
     let mut count = [0; 5];
     let mut stack = vec![root.clone()];
     while let Some(n) = stack.pop() {

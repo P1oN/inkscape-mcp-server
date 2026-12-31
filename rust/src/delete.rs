@@ -1,8 +1,8 @@
 //! Explicitly approved deletion preserves sequential target and mixed-content semantics.
 use crate::{
-    arguments, css_assets,
+    arguments,
     document::{Registry, elements},
-    reparent, structure, style, transaction, xml,
+    identity, structure, style, transaction, xml,
 };
 use libxml::tree::{Document, NodeType};
 use serde_json::{Value, json};
@@ -43,12 +43,16 @@ impl Mutation {
             .get_root_element()
             .ok_or("document could not be parsed safely")?;
         let nodes = elements(root.clone());
+        let mut targets = HashSet::new();
         let mut removed_nodes = HashSet::new();
         let mut removed_ids: HashSet<_> = protected_ids.into_iter().collect();
         for target in nodes.iter().filter(|n| {
             n.get_property_no_ns("id")
                 .is_some_and(|id| self.ids.contains(&id))
         }) {
+            if !targets.insert(target.get_property_no_ns("id")) {
+                return Err("ambiguous object id in document".into());
+            }
             if *target == root {
                 return Err("cannot delete the document root".into());
             }
@@ -62,28 +66,11 @@ impl Mutation {
         if !removed_ids.is_empty() {
             // A stylesheet can hide references in escaped CSS or external imports.
             structure::reject_stylesheets(document)?;
-            for (mut sibling, before) in [
-                (root.get_prev_sibling(), true),
-                (root.get_next_sibling(), false),
-            ] {
-                while let Some(node) = sibling {
-                    if node.get_name() == "xml-stylesheet" {
-                        return Err(
-                            "delete cannot safely inspect external stylesheet references".into(),
-                        );
-                    }
-                    sibling = if before {
-                        node.get_prev_sibling()
-                    } else {
-                        node.get_next_sibling()
-                    };
-                }
-            }
             for node in nodes
                 .iter()
                 .filter(|n| !removed_nodes.contains(&(n.node_ptr() as usize)))
             {
-                let mut refs = reparent::references(node);
+                let mut refs = identity::references(node)?;
                 for ((key, _), value) in node.get_properties_ns() {
                     if matches!(key.as_str(), "aria-labelledby" | "aria-describedby") {
                         refs.extend(value.split_whitespace().map(str::to_owned));
@@ -94,33 +81,7 @@ impl Mutation {
                         for term in value.split(';').map(str::trim) {
                             refs.extend(term.match_indices('.').map(|(i, _)| term[..i].to_owned()));
                         }
-                    } else if matches!(
-                        key.as_str(),
-                        "style"
-                            | "fill"
-                            | "stroke"
-                            | "mask"
-                            | "clip-path"
-                            | "filter"
-                            | "marker"
-                            | "marker-start"
-                            | "marker-mid"
-                            | "marker-end"
-                            | "cursor"
-                    ) {
-                        css_assets::rewrite(&value, |url| {
-                            if let Some(id) = url.strip_prefix('#') {
-                                refs.insert(id.to_owned());
-                            }
-                            Ok(None)
-                        })
-                        .map_err(|_| "delete cannot safely inspect CSS references")?;
                     }
-                }
-                for raw in refs.clone().into_iter().filter(|id| id.contains('%')) {
-                    let decoded = crate::engine_input::uri_path(&raw)
-                        .map_err(|_| "delete cannot safely inspect encoded references")?;
-                    refs.insert(decoded.to_string_lossy().into_owned());
                 }
                 if !refs.is_disjoint(&removed_ids) {
                     return Err(
@@ -272,6 +233,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(xml::serialize(&document), before);
+    }
+    #[test]
+    fn ambiguous_deletion_cannot_skip_references_in_the_second_target() {
+        let mut doc = xml::parse(
+            br##"<svg><rect id="r"/><use id="r" href="#r"/></svg>"##,
+            4096,
+        )
+        .unwrap();
+        let before = xml::serialize(&doc);
+        let mutation = Mutation::build(&json!({"object_ids":["r"]})).unwrap();
+        assert!(mutation.mutate(&mut doc).is_err());
+        assert_eq!(xml::serialize(&doc), before);
     }
     #[test]
     fn deletion_removes_tail_and_skips_detached_descendants() {

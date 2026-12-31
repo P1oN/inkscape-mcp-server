@@ -156,7 +156,7 @@ fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {
         r"^\s*([+-]?(?:[0-9]*\.?[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(px|pt|pc|mm|cm|in)?\s*$",
     )
     .unwrap();
-    let declarations = crate::style::declarations(root);
+    let declarations = crate::style::declarations(root)?;
     for property in ["width", "height"] {
         if let Some(value) = declarations
             .get(property)

@@ -19,14 +19,25 @@ pub(crate) fn paint_order(root: Node) -> Vec<usize> {
     order
 }
 pub(crate) fn reject_stylesheets(document: &Document) -> Result<(), String> {
-    if elements(
-        document
-            .get_root_element()
-            .ok_or("document could not be parsed safely")?,
-    )
-    .iter()
-    .any(|n| n.get_name() == "style")
-    {
+    let root = document
+        .get_root_element()
+        .ok_or("document could not be parsed safely")?;
+    for (mut sibling, before) in [
+        (root.get_prev_sibling(), true),
+        (root.get_next_sibling(), false),
+    ] {
+        while let Some(node) = sibling {
+            if node.get_name() == "xml-stylesheet" {
+                return Err("cannot safely inspect external stylesheet references".into());
+            }
+            sibling = if before {
+                node.get_prev_sibling()
+            } else {
+                node.get_next_sibling()
+            };
+        }
+    }
+    if elements(root).iter().any(|n| n.get_name() == "style") {
         return Err("structural preservation with stylesheets requires inline styles first".into());
     }
     Ok(())

@@ -1,5 +1,5 @@
 //! Root user-unit mapping shared by accurate live query and isolated preview.
-use crate::{arguments, decimal, inspect, style};
+use crate::{arguments, decimal, style};
 use libxml::tree::Node;
 use regex::Regex;
 use serde_json::Value;
@@ -35,7 +35,7 @@ pub(crate) fn length(raw: &str) -> Result<f64, String> {
     Ok(value)
 }
 pub fn root_mapping(root: &Node) -> Result<(f64, f64, f64, f64), String> {
-    let style = inspect::parse_declarations(&root.get_property_no_ns("style").unwrap_or_default());
+    let style = style::declarations(root)?;
     if style.contains_key("width") || style.contains_key("height") {
         return Err("root CSS sizing requires snapshot preparation".into());
     }
@@ -223,6 +223,7 @@ mod tests {
         assert!(length("100%").is_err());
         assert!(mapping("viewBox='0 0 10 20' width='100%' height='20'").is_err());
         assert!(mapping("style='width:10px'").is_err());
+        assert!(mapping("style='width:200px;broken'").is_err());
         assert!(mapping("viewBox='0 0 10 20' preserveAspectRatio='xMinYMin nonsense'").is_err());
     }
 

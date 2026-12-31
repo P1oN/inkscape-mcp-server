@@ -374,7 +374,10 @@ mod tests {
             .find(|n| n.get_property_no_ns("id").as_deref() == Some("line"))
             .unwrap();
         assert_eq!(
-            style::declarations(&target).get("fill").map(String::as_str),
+            style::declarations(&target)
+                .unwrap()
+                .get("fill")
+                .map(String::as_str),
             Some("none")
         );
         let report = crate::authoring_analysis::analyze(

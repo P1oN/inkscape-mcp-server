@@ -2,7 +2,7 @@
 use crate::{
     adopt, arguments, create,
     document::{Registry, elements},
-    reparent, structure, style, transaction, validate, xml,
+    identity, structure, style, transaction, validate, xml,
 };
 use libxml::{
     bindings,
@@ -76,14 +76,16 @@ fn mutate(
         return Err("fragment ID conflicts with the rest of the document".into());
     }
     let known: HashSet<_> = new_ids.union(&outside_ids).cloned().collect();
-    if new_nodes
-        .iter()
-        .any(|n| !reparent::references(n).is_subset(&known))
-    {
-        return Err("fragment contains unresolved references".into());
+    for n in &new_nodes {
+        if !identity::references(n)?.is_subset(&known) {
+            return Err("fragment contains unresolved references".into());
+        }
     }
     let removed: HashSet<_> = old_ids.difference(&new_ids).cloned().collect();
-    let external: HashSet<_> = outside.iter().flat_map(reparent::references).collect();
+    let mut external = HashSet::new();
+    for n in &outside {
+        external.extend(identity::references(n)?);
+    }
     if !external.is_disjoint(&removed) {
         return Err("rest of document references IDs removed by fragment replacement".into());
     }

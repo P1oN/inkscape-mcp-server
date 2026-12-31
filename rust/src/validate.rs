@@ -7,12 +7,8 @@ use crate::{
     xml,
 };
 use libxml::tree::Document;
-use regex::Regex;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::LazyLock};
-
-static REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"url\(\s*['"]?#([^'")\s]+)['"]?\s*\)"#).unwrap());
+use std::collections::HashSet;
 
 fn finding(code: &str, severity: &str, message: String, locator: Option<String>) -> Value {
     json!({"code":code,"severity":severity,"message":message,"locator":locator})
@@ -249,30 +245,18 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
         if let Some(id) = n.get_property_no_ns("id").filter(|s| !s.is_empty()) {
             *defined.entry(id).or_default() += 1;
         }
-        if let Some(href) = href
-            && let Some(fragment) = href
-                .strip_prefix('#')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            references.insert(fragment.to_owned());
-        }
-        for attr in [
-            "fill",
-            "stroke",
-            "mask",
-            "clip-path",
-            "filter",
-            "style",
-            "marker-start",
-            "marker-mid",
-            "marker-end",
-        ] {
-            if let Some(v) = n.get_property_no_ns(attr) {
-                for c in REF.captures_iter(&v) {
-                    references.insert(c[1].trim().to_owned());
-                }
+        match crate::identity::references(n) {
+            Ok(refs) => {
+                let mut refs = refs.into_iter().collect::<Vec<_>>();
+                refs.sort();
+                references.extend(refs);
             }
+            Err(message) => findings.push(finding(
+                "unsupported_reference",
+                "error",
+                message,
+                n.get_property_no_ns("id"),
+            )),
         }
     }
     for (id, count) in &defined {

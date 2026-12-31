@@ -2,6 +2,27 @@
 use cssparser::{Parser, Token};
 const REFUSED: &str = "engine input refused: unsupported CSS dependency syntax";
 
+pub(crate) fn css_property(name: &str) -> bool {
+    matches!(
+        name,
+        "style"
+            | "fill"
+            | "stroke"
+            | "filter"
+            | "clip-path"
+            | "mask"
+            | "cursor"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "color-profile"
+            | "shape-inside"
+            | "shape-subtract"
+            | "shape-outside"
+    )
+}
+
 pub fn rewrite(
     value: &str,
     mut replace: impl FnMut(&str) -> Result<Option<String>, String>,

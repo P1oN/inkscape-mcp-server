@@ -72,11 +72,11 @@ fn bottom(document: &Document, ids: &[String], op: &str) -> Option<String> {
         .filter_map(|n| n.get_property_no_ns("id"))
         .find(|id| ids.contains(id))
 }
-fn effective(n: &Node, key: &str) -> Option<String> {
-    style::declarations(n)
+fn effective(n: &Node, key: &str) -> Result<Option<String>, String> {
+    Ok(style::declarations(n)?
         .get(key)
         .cloned()
-        .or_else(|| n.get_property_no_ns(key))
+        .or_else(|| n.get_property_no_ns(key)))
 }
 const SODIPODI_NS: &str = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd";
 const LEGACY_SODIPODI_NS: &str = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.0.dtd";
@@ -426,10 +426,12 @@ fn finish_outline(old: &Document, new: &mut Document, ids: &[String]) -> Result<
     for id in ids {
         if let Some(mut node) = find(new, id)
             && node.get_name() == "path"
-            && effective(&node, "fill").is_none()
+            && effective(&node, "fill")?.is_none()
         {
             let fill = find(old, id)
-                .and_then(|n| effective(&n, "stroke"))
+                .map(|n| effective(&n, "stroke"))
+                .transpose()?
+                .flatten()
                 .filter(|v| !v.trim().is_empty() && v.trim().to_lowercase() != "none")
                 .map(|v| v.trim().to_owned())
                 .unwrap_or_else(|| "#000000".into());
@@ -585,12 +587,13 @@ pub(crate) fn validate_result(old: &Document, new: &Document) -> Result<(), Stri
             return Err("path operation produced duplicate SVG ids".into());
         }
     }
-    if nodes
-        .iter()
-        .flat_map(crate::reparent::references)
-        .any(|id| before.contains(&id) && !present.contains(&id))
-    {
-        return Err("path operation would leave a reference to a removed SVG id".into());
+    for node in &nodes {
+        if identity::references(node)?
+            .iter()
+            .any(|id| before.contains(id) && !present.contains(id))
+        {
+            return Err("path operation would leave a reference to a removed SVG id".into());
+        }
     }
     Ok(())
 }
@@ -718,7 +721,6 @@ pub fn apply(registry: &Registry, op: &str, args: &Value) -> Result<Value, Strin
                             .set_property("id", &bottom)
                             .map_err(|_| "path operation failed")?;
                         identity::rewrite_references(
-                            &new,
                             &mut elements(new.get_root_element().unwrap()),
                             &HashMap::from([(found, bottom.clone())]),
                         )?;
@@ -784,16 +786,28 @@ mod tests {
         assert_eq!(action("cleanup_paths"), "path-simplify");
     }
     #[test]
+    fn outline_never_infers_black_from_an_unreadable_style() {
+        let old = xml::parse(
+            br#"<svg><path id="a" style="stroke:green;broken"/></svg>"#,
+            4096,
+        )
+        .unwrap();
+        let mut new = xml::parse(br#"<svg><path id="a" d="M0 0 L1 1"/></svg>"#, 4096).unwrap();
+        let before = xml::serialize(&new);
+        assert!(finish_outline(&old, &mut new, &["a".into()]).is_err());
+        assert_eq!(xml::serialize(&new), before);
+    }
+    #[test]
     fn outlines_restore_stroke_color_and_remove_only_new_empty_stubs() {
         let old = xml::parse(br##"<svg xmlns="http://www.w3.org/2000/svg"><path id="a" style="stroke:green"/><g id="kept"/><path id="b" stroke="none"/></svg>"##,4096).unwrap();
         let mut new = xml::parse(br##"<svg xmlns="http://www.w3.org/2000/svg"><path id="a" d="M0 0 L1 1"/><g id="kept"/><path id="b" d="M0 0 L2 2"/><g id="stub"/><g id="marker"><path d="M1 1 L3 3"/></g></svg>"##,4096).unwrap();
         finish_outline(&old, &mut new, &["a".into(), "b".into()]).unwrap();
         assert_eq!(
-            effective(&find(&new, "a").unwrap(), "fill"),
+            effective(&find(&new, "a").unwrap(), "fill").unwrap(),
             Some("green".into())
         );
         assert_eq!(
-            effective(&find(&new, "b").unwrap(), "fill"),
+            effective(&find(&new, "b").unwrap(), "fill").unwrap(),
             Some("#000000".into())
         );
         assert!(find(&new, "stub").is_none());
