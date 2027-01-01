@@ -27,11 +27,12 @@ pub fn document(registry: &Registry, args: &Value) -> Result<Value, String> {
         .canonicalize()
         .unwrap_or_else(|_| destination.clone());
     for managed in registry.entries.values() {
-        for path in [
-            managed.directory().join("original.svg"),
-            managed.working(),
-            managed.source.clone().into(),
-        ] {
+        let original = managed.directory().join("original.svg");
+        let working = managed.working();
+        for path in [original.as_path(), working.as_path()]
+            .into_iter()
+            .chain(managed.source.path())
+        {
             let path = registry.workspace.roots[managed.root].join(path);
             if path.canonicalize().unwrap_or(path) == resolved {
                 return Err("cannot overwrite a managed document file".into());

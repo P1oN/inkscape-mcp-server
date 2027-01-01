@@ -45,7 +45,7 @@ pub(crate) enum PublishError {
 }
 
 impl PublishError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::BeforeRename(message) => message,
             Self::DirectorySync(_) => "directory sync failed".into(),

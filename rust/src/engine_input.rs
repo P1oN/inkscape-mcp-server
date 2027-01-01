@@ -90,7 +90,7 @@ impl Prepared {
                 })
             };
             for ((name, ns), value) in node.get_properties_ns() {
-                if css_property(&name) {
+                if crate::css_assets::css_property(&name) {
                     let restored = restore_css(&value)?;
                     if restored != value {
                         if let Some(ns) = ns {
@@ -196,9 +196,19 @@ fn raster_extension(bytes: &[u8]) -> Option<&'static str> {
 /// In particular, literal %, # and ? must never become URI syntax on restoration.
 pub(crate) fn path_uri(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or(UNSUPPORTED)?;
+    encode_uri_component(path, b"/")
+}
+
+/// An SVG ID is a literal value, including any percent signs. Encode it once
+/// when emitting a link, keeping the ordinary SVG identifier alphabet intact.
+pub(crate) fn fragment_uri(id: &str) -> Result<String, String> {
+    encode_uri_component(id, b":").map(|encoded| format!("#{encoded}"))
+}
+
+fn encode_uri_component(raw: &str, extra: &[u8]) -> Result<String, String> {
     let mut uri = String::new();
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || extra.contains(&byte) {
             uri.push(char::from(byte));
         } else {
             use std::fmt::Write;
@@ -223,6 +233,10 @@ pub(crate) fn uri_path(href: &str) -> Result<PathBuf, String> {
     if raw.contains(['?', '#']) {
         return Err(UNSUPPORTED.into());
     }
+    decode_uri_component(raw).map(PathBuf::from)
+}
+
+pub(crate) fn decode_uri_component(raw: &str) -> Result<String, String> {
     let mut decoded = Vec::new();
     let bytes = raw.as_bytes();
     let mut index = 0;
@@ -241,25 +255,7 @@ pub(crate) fn uri_path(href: &str) -> Result<PathBuf, String> {
     if path.contains('\0') {
         return Err(UNSUPPORTED.into());
     }
-    Ok(PathBuf::from(path))
-}
-
-fn css_property(name: &str) -> bool {
-    matches!(
-        name,
-        "style"
-            | "fill"
-            | "stroke"
-            | "filter"
-            | "clip-path"
-            | "mask"
-            | "cursor"
-            | "marker"
-            | "marker-start"
-            | "marker-mid"
-            | "marker-end"
-            | "color-profile"
-    )
+    Ok(path)
 }
 
 fn stage_css_url(
@@ -542,7 +538,7 @@ fn prepare_inner(
             })
         };
         for ((name, ns), value) in node.get_properties_ns() {
-            if css_property(&name) {
+            if crate::css_assets::css_property(&name) {
                 let staged = stage_css(&value)?;
                 if staged != value {
                     if let Some(ns) = ns {

@@ -48,7 +48,7 @@ fn operation_preview_inner(
     ensure_raster_bounds(&root)?;
     // Use the exact transaction bytes, retaining the source's asset base.
     let input_bytes =
-        crate::engine_input::prepare(workspace, entry.root, Path::new(&entry.source), svg)?;
+        crate::engine_input::prepare(workspace, entry.root, entry.source.origin(), svg)?;
     let temporary = tempfile::Builder::new()
         .prefix("imcp-render-")
         .tempdir()
@@ -156,7 +156,7 @@ fn ensure_raster_bounds(root: &libxml::tree::Node) -> Result<(), String> {
         r"^\s*([+-]?(?:[0-9]*\.?[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(px|pt|pc|mm|cm|in)?\s*$",
     )
     .unwrap();
-    let declarations = crate::style::declarations(root);
+    let declarations = crate::style::declarations(root)?;
     for property in ["width", "height"] {
         if let Some(value) = declarations
             .get(property)
@@ -231,7 +231,10 @@ mod tests {
             max_input: 4096,
             max_output: 4096,
         };
-        let entry = Entry::new(0, "source.svg".into());
+        let entry = Entry::new(
+            0,
+            crate::document::DocumentSource::WorkspaceFile("source.svg".into()),
+        );
         workspace.ensure_directory(0, &entry.directory()).unwrap();
         let lock = entry.lock(&workspace).unwrap();
         let path = root.join(entry.directory());

@@ -337,7 +337,7 @@ where
     let lock = entry.lock(&registry.workspace)?;
     crate::recovery::recover_document(registry, &lock)?;
     let mut record = record(id, tool, risk, params, true);
-    let operation = record["operation_id"].as_str().unwrap().to_owned();
+    let operation = record["operation_id"].as_str().unwrap();
     let label = format!("pre-{tool}");
     let bytes = registry
         .workspace
@@ -347,7 +347,7 @@ where
         })?;
     // Commands that can dispatch a renderer need durable intent before dispatch.
     // For pure DOM changes, keep the no-op path independent of snapshot capacity.
-    let prepare = || prepare_snapshot(registry, entry, Some(&label), Some(&operation), bytes.len());
+    let prepare = || prepare_snapshot(registry, entry, Some(&label), Some(operation), bytes.len());
     let prepared = if PRE_AUDIT {
         let plan = prepare()?;
         persist(registry, entry, &record)?;
@@ -380,7 +380,7 @@ where
         if PRE_AUDIT {
             registry
                 .workspace
-                .remove_file(entry.root, &record_path(entry, &operation))?;
+                .remove_file(entry.root, &record_path(entry, operation))?;
         }
         return Ok(
             json!({"doc_id":id,"operation_id":"","snapshot_id":"","changed":false,
@@ -407,75 +407,104 @@ where
             plan
         }
     };
-    let pre = publish_snapshot(registry, &lock, plan, &bytes)?;
-    let preview_before =
-        preview::operation_preview(&registry.workspace, &lock, &operation, "before", &bytes);
-    // A failed render is optional. Losing the document during the render is fatal.
-    lock.verify(&registry.workspace)?;
-    // Publish the recovery link and journal before replacing the head. A crash
-    // can then be distinguished from a completed edit without guessing.
+    let applied = commit(
+        registry,
+        &lock,
+        record,
+        plan,
+        &bytes,
+        &after,
+        CommitKind::Edit,
+    )?;
+    Ok(
+        json!({"doc_id":id,"operation_id":applied["operation_id"],"snapshot_id":applied["snapshot_id"],
+        "changed":true,"summary":summary,"preview_before":applied["previews"]["before"],
+        "preview_after":applied["previews"]["after"]}),
+    )
+}
+
+enum CommitKind {
+    Edit,
+    Restore,
+}
+
+/// The caller has persisted intent and holds the document lock from recovery
+/// through publication. Only edits render previews. Both paths commit when the
+/// applied record is durable and return that record for the tool's response.
+fn commit(
+    registry: &Registry,
+    lock: &DocumentLock<'_>,
+    mut record: Value,
+    plan: SnapshotPlan,
+    before: &[u8],
+    after: &[u8],
+    kind: CommitKind,
+) -> Result<Value, String> {
+    let entry = lock.entry;
+    let ws = &registry.workspace;
+    let operation = record["operation_id"].as_str().unwrap().to_owned();
+    let action = match kind {
+        CommitKind::Edit => "edit",
+        CommitKind::Restore => "restore",
+    };
+    let pre = publish_snapshot(registry, lock, plan, before)?;
+    let preview_before = if let CommitKind::Edit = kind {
+        let png = preview::operation_preview(ws, lock, &operation, "before", before);
+        // A failed render is optional. Losing the document during it is fatal.
+        lock.verify(ws)?;
+        png
+    } else {
+        None
+    };
     record["snapshot_id"] = pre["snapshot_id"].clone();
     record["updated_at"] = json!(now());
     persist(registry, entry, &record)?;
-    let journal = crate::recovery::prepare(registry, &lock, &record, &bytes, &after)?;
-    lock.verify(&registry.workspace)?;
-    if let Err(error) = registry
-        .workspace
-        .atomic_write(entry.root, &entry.working(), &after)
-    {
-        // A failed post-rename sync can report an error after replacement. Always restore bytes.
-        lock.verify(&registry.workspace)?;
-        let rollback = registry
-            .workspace
-            .atomic_write(entry.root, &entry.working(), &bytes);
+    let journal = crate::recovery::prepare(registry, lock, &record, before, after)?;
+
+    let rollback = |mut record: Value, error: String| {
+        let restored = ws.atomic_write(entry.root, &entry.working(), before);
         record["status"] = json!("discarded");
-        record["snapshot_id"] = pre["snapshot_id"].clone();
         record["updated_at"] = json!(now());
         let _ = persist(registry, entry, &record);
-        return Err(if rollback.is_ok() {
+        if restored.is_ok() {
             error
         } else {
-            "edit persistence failed; restore the recorded snapshot before retrying".into()
-        });
+            format!("{action} persistence failed; restore the recorded snapshot before retrying")
+        }
+    };
+    lock.verify(ws)?;
+    if let Err(error) = ws.atomic_write(entry.root, &entry.working(), after) {
+        // A failed directory sync may follow a successful rename.
+        lock.verify(ws)?;
+        return Err(rollback(record, error));
     }
     #[cfg(test)]
     after_working_test();
-    lock.verify(&registry.workspace)?;
-    let preview_after =
-        preview::operation_preview(&registry.workspace, &lock, &operation, "after", &after);
-    journal.verify_publication(registry, &lock)?;
-    record["snapshot_id"] = pre["snapshot_id"].clone();
+    let preview_after = if let CommitKind::Edit = kind {
+        lock.verify(ws)?;
+        preview::operation_preview(ws, lock, &operation, "after", after)
+    } else {
+        None
+    };
+    journal.verify_publication(registry, lock)?;
     record["status"] = json!("applied");
     record["updated_at"] = json!(now());
-    // Only the private Operation Record stores retention digests. MCP still
-    // returns the published relative paths (or null if rendering failed).
-    let mut attach = |phase: &str, published: preview::PublishedPreview| {
-        record["previews"][phase] = json!(published.path);
-        record["preview_sha256"][phase] = json!(published.sha256);
-        published.path
-    };
-    let preview_before = preview_before.map(|png| attach("before", png));
-    let preview_after = preview_after.map(|png| attach("after", png));
-    if persist(registry, entry, &record).is_err() {
-        journal.verify_publication(registry, &lock)?;
-        let rollback = registry
-            .workspace
-            .atomic_write(entry.root, &entry.working(), &bytes);
-        record["status"] = json!("discarded");
-        let _ = persist(registry, entry, &record);
-        return Err(if rollback.is_ok() {
-            "operation record could not be persisted; edit rolled back".into()
-        } else {
-            "edit persistence failed; restore the recorded snapshot before retrying".into()
-        });
+    for (phase, published) in [("before", preview_before), ("after", preview_after)] {
+        if let Some(png) = published {
+            record["previews"][phase] = json!(png.path);
+            record["preview_sha256"][phase] = json!(png.sha256);
+        }
     }
-    // A durable applied record commits the edit; a failed journal cleanup is
-    // harmless and is retried at the next explicit startup maintenance pass.
-    let _ = crate::recovery::finish(registry, &lock, &operation);
-    Ok(
-        json!({"doc_id":id,"operation_id":operation,"snapshot_id":pre["snapshot_id"],
-        "changed":true,"summary":summary,"preview_before":preview_before,"preview_after":preview_after}),
-    )
+    if persist(registry, entry, &record).is_err() {
+        journal.verify_publication(registry, lock)?;
+        return Err(rollback(
+            record,
+            format!("operation record could not be persisted; {action} rolled back"),
+        ));
+    }
+    // An applied record commits the head even if journal cleanup must be retried.
+    let _ = crate::recovery::finish(registry, lock, &operation);
+    Ok(record)
 }
 
 pub(crate) fn snapshot_source(
@@ -515,68 +544,34 @@ pub fn restore(registry: &Registry, id: &str, snapshot_id: &str) -> Result<Value
         registry
             .workspace
             .read(entry.root, &entry.working(), registry.workspace.max_input)?;
-    let mut record = record(
+    let record = record(
         id,
         "restore_snapshot",
         "medium",
         json!({"snapshot_id":snapshot_id}),
         true,
     );
-    let operation = record["operation_id"].as_str().unwrap().to_owned();
+    let operation = record["operation_id"].as_str().unwrap();
     let plan = prepare_snapshot(
         registry,
         entry,
         Some(&format!("pre-restore before {snapshot_id}")),
-        Some(&operation),
+        Some(operation),
         before.len(),
     )?;
     persist(registry, entry, &record)?;
-    let pre = publish_snapshot(registry, &lock, plan, &before)?;
-    record["snapshot_id"] = pre["snapshot_id"].clone();
-    record["updated_at"] = json!(now());
-    persist(registry, entry, &record)?;
-    let journal = crate::recovery::prepare(registry, &lock, &record, &before, &bytes)?;
-    lock.verify(&registry.workspace)?;
-    if let Err(error) = registry
-        .workspace
-        .atomic_write(entry.root, &entry.working(), &bytes)
-    {
-        lock.verify(&registry.workspace)?;
-        let rollback = registry
-            .workspace
-            .atomic_write(entry.root, &entry.working(), &before);
-        record["status"] = json!("discarded");
-        record["updated_at"] = json!(now());
-        let _ = persist(registry, entry, &record);
-        return Err(if rollback.is_ok() {
-            error
-        } else {
-            "restore persistence failed; restore the recorded snapshot before retrying".into()
-        });
-    }
-    #[cfg(test)]
-    after_working_test();
-    journal.verify_publication(registry, &lock)?;
-    record["status"] = json!("applied");
-    record["updated_at"] = json!(now());
-    if persist(registry, entry, &record).is_err() {
-        journal.verify_publication(registry, &lock)?;
-        let rollback = registry
-            .workspace
-            .atomic_write(entry.root, &entry.working(), &before);
-        record["status"] = json!("discarded");
-        record["updated_at"] = json!(now());
-        let _ = persist(registry, entry, &record);
-        return Err(if rollback.is_ok() {
-            "operation record could not be persisted; restore rolled back".into()
-        } else {
-            "restore persistence failed; restore the recorded snapshot before retrying".into()
-        });
-    }
-    let _ = crate::recovery::finish(registry, &lock, &operation);
+    let applied = commit(
+        registry,
+        &lock,
+        record,
+        plan,
+        &before,
+        &bytes,
+        CommitKind::Restore,
+    )?;
     Ok(
-        json!({"doc_id":id,"restored_from":snapshot_id,"operation_id":operation,
-        "pre_restore_snapshot_id":pre["snapshot_id"],"restored_sha256":format!("{:x}", Sha256::digest(&bytes)),
+        json!({"doc_id":id,"restored_from":snapshot_id,"operation_id":applied["operation_id"],
+        "pre_restore_snapshot_id":applied["snapshot_id"],"restored_sha256":format!("{:x}", Sha256::digest(&bytes)),
         "restored_size_bytes":bytes.len()}),
     )
 }
@@ -793,10 +788,17 @@ mod tests {
                 .workspace
                 .read(entry.root, &record_path(entry, op), 65536)
                 .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&audit).unwrap()["status"],
-                "applied"
-            );
+            let audit: Value = serde_json::from_slice(&audit).unwrap();
+            assert_eq!(audit["status"], "applied");
+            if audit["tool"] == "restore_snapshot" {
+                assert_eq!(audit["snapshot_id"], restored["pre_restore_snapshot_id"]);
+                assert_eq!(audit["params"]["snapshot_id"], change["snapshot_id"]);
+                assert_eq!(audit["previews"], json!({}));
+            } else {
+                assert_eq!(audit["snapshot_id"], change["snapshot_id"]);
+                assert_eq!(audit["previews"]["before"], change["preview_before"]);
+                assert_eq!(audit["previews"]["after"], change["preview_after"]);
+            }
         }
         let summary = crate::retention::sweep(&registry);
         assert_eq!(summary["failures"], 0);
@@ -1263,7 +1265,11 @@ mod tests {
                     &json!({"doc_id":id,"object_ids":["r"],"color":"red"}),
                 )
             };
-            assert!(result.unwrap_err().contains("rolled back"));
+            let action = if restoring { "restore" } else { "edit" };
+            assert_eq!(
+                result.unwrap_err(),
+                format!("operation record could not be persisted; {action} rolled back")
+            );
             assert_eq!(
                 registry
                     .workspace

@@ -62,7 +62,7 @@ fn mutate(registry: &Registry, id: &str, document: &mut Document) -> Result<Stri
         crate::engine_input::prepare(
             &registry.workspace,
             entry.root,
-            Path::new(&entry.source),
+            entry.source.origin(),
             &xml::serialize(&probe),
         )?
     } else {

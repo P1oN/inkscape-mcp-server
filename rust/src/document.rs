@@ -13,13 +13,38 @@ const PERSIST_HINT: &str = "Edits apply to a working copy — your original file
 #[cfg(test)]
 thread_local! {
     static BEFORE_REGISTRY_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_RELOAD_WORKING_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+pub(crate) enum DocumentSource {
+    Created,
+    WorkspaceFile(PathBuf),
+    LiveCapture(PathBuf),
+    // Startup recovery only knows a directory ID, never a reloadable source.
+    Unregistered,
+}
+
+impl DocumentSource {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::WorkspaceFile(path) | Self::LiveCapture(path) => Some(path),
+            Self::Created | Self::Unregistered => None,
+        }
+    }
+
+    // Generated documents still resolve resources relative to the workspace
+    // root and keep the traditional default export basename and registry label.
+    pub(crate) fn origin(&self) -> &Path {
+        self.path().unwrap_or_else(|| Path::new("document.svg"))
+    }
 }
 
 #[derive(Clone)]
 pub struct Entry {
     pub id: String,
     pub root: usize,
-    pub source: String,
+    pub(crate) source: DocumentSource,
     pub opened_at: String,
 }
 
@@ -65,7 +90,7 @@ pub(crate) fn verify_directory(
 }
 
 impl Entry {
-    pub(crate) fn new(root: usize, source: String) -> Self {
+    pub(crate) fn new(root: usize, source: DocumentSource) -> Self {
         Self {
             id: format!("d_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             root,
@@ -132,7 +157,7 @@ impl Registry {
             .read(root, &relative, self.workspace.max_input)?;
         self.seed(
             root,
-            relative.to_string_lossy().into_owned(),
+            DocumentSource::WorkspaceFile(relative),
             bytes,
             "open_document",
         )
@@ -189,7 +214,7 @@ impl Registry {
         }
         self.seed(
             0,
-            "document.svg".into(),
+            DocumentSource::Created,
             xml::serialize(&document),
             "create_document",
         )
@@ -198,7 +223,7 @@ impl Registry {
     fn seed(
         &mut self,
         root: usize,
-        source: String,
+        source: DocumentSource,
         bytes: Vec<u8>,
         tool: &str,
     ) -> Result<Value, String> {
@@ -239,10 +264,18 @@ impl Registry {
             self.workspace
                 .ensure_directory(root, &entry.directory().join(directory))?;
         }
-        let mut entries: Vec<_> = self.entries.values().filter(|e| e.root == root).map(|e| json!({
-            "doc_id":e.id,"source_path":e.source,"workspace_dir_name":e.id,"opened_at":e.opened_at
-        })).collect();
-        entries.push(json!({"doc_id":entry.id,"source_path":entry.source,"workspace_dir_name":entry.id,"opened_at":entry.opened_at}));
+        let entries: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.root == root)
+            .chain(std::iter::once(entry))
+            .map(|e| {
+                json!({
+                    "doc_id":e.id,"source_path":e.source.origin().to_string_lossy(),
+                    "workspace_dir_name":e.id,"opened_at":e.opened_at
+                })
+            })
+            .collect();
         #[cfg(test)]
         BEFORE_REGISTRY_TEST.with(|hook| {
             if let Some(action) = hook.borrow_mut().take() {
@@ -305,28 +338,41 @@ impl Registry {
         let previous_working =
             self.workspace
                 .read(entry.root, &entry.working(), self.workspace.max_input)?;
-        let source = self.workspace.roots[entry.root].join(&entry.source);
-        // Preserve the legacy seed sentinel and missing/nonregular-source fallback.
-        let external = entry.source != "document.svg" && source.is_file();
-        let bytes = if external {
-            let (root, relative) = self
-                .workspace
-                .resolve_input(&source.to_string_lossy(), None)?;
-            self.workspace
-                .read(root, &relative, self.workspace.max_input)?
-        } else {
-            previous_original.clone()
+        // Reopen the registered relative path under the original root through
+        // the descriptor walk. A replaced symlink must never redirect reload.
+        let replacement = match &entry.source {
+            DocumentSource::Created => None,
+            DocumentSource::WorkspaceFile(path) | DocumentSource::LiveCapture(path) => Some(
+                self.workspace
+                    .read(entry.root, path, self.workspace.max_input)?,
+            ),
+            DocumentSource::Unregistered => return Err("document id not found".into()),
         };
+        let bytes = replacement.as_deref().unwrap_or(&previous_original);
         // Refuse malformed replacement before overwriting either managed copy.
-        let parsed = xml::parse(&bytes, self.workspace.max_input)?;
+        let parsed = xml::parse(bytes, self.workspace.max_input)?;
         let result_summary = summary(id, &parsed)?;
-        let write = (|| {
-            if external {
-                self.workspace.atomic_write(entry.root, &original, &bytes)?;
-            }
+        // The directory name may have been reused while parsing or syncing.
+        // Check ownership before staging and again just before each rename.
+        let write_locked = |path: &Path, data: &[u8]| {
+            lock.verify(&self.workspace)?;
             self.workspace
-                .atomic_write(entry.root, &entry.working(), &bytes)
+                .atomic_write_checked(entry.root, path, data, || lock.verify(&self.workspace))
+                .map_err(crate::workspace::PublishError::message)
+        };
+        let write = (|| {
+            if replacement.is_some() {
+                write_locked(&original, bytes)?;
+            }
+            #[cfg(test)]
+            BEFORE_RELOAD_WORKING_TEST.with(|hook| {
+                if let Some(action) = hook.borrow_mut().take() {
+                    action();
+                }
+            });
+            write_locked(&entry.working(), bytes)
         })();
+        lock.verify(&self.workspace)?;
         if let Err(error) = write {
             // fsync errors can occur after rename; restore both prior byte streams.
             let restore = |path: &Path, previous: &[u8]| {
@@ -337,7 +383,7 @@ impl Registry {
                 {
                     Ok(())
                 } else {
-                    self.workspace.atomic_write(entry.root, path, previous)
+                    write_locked(path, previous)
                 }
             };
             let baseline = restore(&original, &previous_original);
@@ -425,18 +471,138 @@ fn summary(id: &str, document: &Document) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_registry_destination_does_not_publish_a_document_or_copy() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        let mut registry = Registry {
+    use std::fs;
+
+    fn fixture() -> (tempfile::TempDir, Registry) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry {
             workspace: Workspace {
-                roots: vec![root.clone()],
+                roots: vec![dir.path().canonicalize().unwrap()],
                 max_input: 4096,
                 max_output: 4096,
             },
             entries: indexmap::IndexMap::new(),
         };
+        (dir, registry)
+    }
+
+    #[test]
+    fn reload_distinguishes_created_seed_and_real_document_svg() {
+        let (dir, mut registry) = fixture();
+        let source = dir.path().join("document.svg");
+        fs::write(&source, b"<svg/>").unwrap();
+        let created = registry.create(&json!({"width":10,"height":20})).unwrap();
+        let opened = registry.open(&json!({"path":"document.svg"})).unwrap();
+        let seed = &registry.entries[created["doc_id"].as_str().unwrap()];
+        let path = dir.path().join(seed.working());
+        let baseline = fs::read(&path).unwrap();
+        fs::write(&path, b"<svg><rect/></svg>").unwrap();
+        let replacement = b"<svg><circle/></svg>";
+        fs::write(&source, replacement).unwrap();
+        registry.reload(&created).unwrap();
+        assert_eq!(fs::read(path).unwrap(), baseline);
+        let refreshed = registry.reload(&opened).unwrap();
+        let entry = &registry.entries[opened["doc_id"].as_str().unwrap()];
+        assert_eq!(refreshed["summary"]["num_objects"], 1);
+        assert_eq!(
+            fs::read(dir.path().join(entry.working())).unwrap(),
+            replacement
+        );
+        assert_eq!(fs::read(&source).unwrap(), replacement);
+    }
+
+    #[test]
+    fn reload_does_not_publish_or_roll_back_into_a_replaced_directory() {
+        let (dir, mut registry) = fixture();
+        let source = dir.path().join("source.svg");
+        fs::write(&source, b"<svg/>").unwrap();
+        let opened = registry.open(&json!({"path":"source.svg"})).unwrap();
+        let entry = &registry.entries[opened["doc_id"].as_str().unwrap()];
+        let directory = dir.path().join(entry.directory());
+        let moved = dir.path().join("moved");
+        let working = dir.path().join(entry.working());
+        let original = directory.join("original.svg");
+        fs::write(&source, b"<svg><rect/></svg>").unwrap();
+        BEFORE_RELOAD_WORKING_TEST.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&directory, moved).unwrap();
+                fs::create_dir_all(directory.join("working")).unwrap();
+                fs::write(directory.join("original.svg"), b"other baseline").unwrap();
+                fs::write(directory.join("working/document.svg"), b"other working").unwrap();
+            }));
+        });
+        let error = registry.reload(&opened).unwrap_err();
+        assert!(error.contains("document directory changed"), "{error}");
+        assert_eq!(fs::read(original).unwrap(), b"other baseline");
+        assert_eq!(fs::read(working).unwrap(), b"other working");
+    }
+
+    #[test]
+    fn save_reserves_only_real_document_sources() {
+        let (dir, mut registry) = fixture();
+        let created = registry.create(&json!({"width":10,"height":20})).unwrap();
+        let args = json!({"doc_id":created["doc_id"],"dest_path":"document.svg"});
+        crate::save::document(&registry, &args).unwrap();
+        let path = dir.path().join("document.svg");
+        let saved = fs::read(&path).unwrap();
+        registry.open(&json!({"path":"document.svg"})).unwrap();
+        let approved = json!({"doc_id":created["doc_id"],"dest_path":"document.svg",
+            "overwrite":true,"approval_token":"approved"});
+        assert_eq!(
+            crate::save::document(&registry, &approved).unwrap_err(),
+            "cannot overwrite a managed document file"
+        );
+        assert_eq!(fs::read(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn reload_refuses_lost_or_replaced_sources_and_keeps_pre_reload_checkpoint() {
+        let (dir, mut registry) = fixture();
+        let source = dir.path().join("fixture.svg");
+        let other = dir.path().join("replacement.svg");
+        let original = b"<svg/>";
+        let edited = b"<svg><rect/></svg>";
+        fs::write(&source, original).unwrap();
+        let opened = registry.open(&json!({"path":"fixture.svg"})).unwrap();
+        let entry = &registry.entries[opened["doc_id"].as_str().unwrap()];
+        let working = dir.path().join(entry.working());
+        fs::write(&working, edited).unwrap();
+        fs::rename(&source, &other).unwrap();
+        let check_refusal = |count: usize| {
+            assert!(
+                registry
+                    .reload(&opened)
+                    .unwrap_err()
+                    .starts_with("path rejected")
+            );
+            assert_eq!(fs::read(&working).unwrap(), edited);
+            assert_eq!(
+                fs::read(dir.path().join(entry.directory()).join("original.svg")).unwrap(),
+                original
+            );
+            let checkpoints = crate::transaction::list_snapshots(&registry, entry).unwrap();
+            assert_eq!(checkpoints.len(), count);
+            let last = checkpoints.last().unwrap();
+            assert_eq!(last["label"], "pre-reload");
+            let checkpoint = dir
+                .path()
+                .join(entry.directory())
+                .join("snapshots")
+                .join(last["file"].as_str().unwrap());
+            assert_eq!(fs::read(checkpoint).unwrap(), edited);
+        };
+        check_refusal(1);
+        std::os::unix::fs::symlink(&other, &source).unwrap();
+        check_refusal(2);
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        check_refusal(3);
+    }
+
+    #[test]
+    fn failed_registry_destination_does_not_publish_a_document_or_copy() {
+        let (_dir, mut registry) = fixture();
+        let root = registry.workspace.roots[0].clone();
         std::fs::create_dir_all(root.join(".inkscape-mcp/registry.json")).unwrap();
         std::fs::write(root.join("fixture.svg"), "<svg><rect id=\"r\"/></svg>").unwrap();
         assert!(registry.open(&json!({"path":"fixture.svg"})).is_err());
@@ -450,16 +616,8 @@ mod tests {
 
     #[test]
     fn late_registry_write_failure_does_not_publish_candidate_in_memory() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        let mut registry = Registry {
-            workspace: Workspace {
-                roots: vec![root.clone()],
-                max_input: 4096,
-                max_output: 4096,
-            },
-            entries: indexmap::IndexMap::new(),
-        };
+        let (_dir, mut registry) = fixture();
+        let root = registry.workspace.roots[0].clone();
         let original = b"<svg><rect id=\"r\"/></svg>";
         std::fs::write(root.join("fixture.svg"), original).unwrap();
         let destination = root.join(".inkscape-mcp/registry.json");
@@ -481,16 +639,8 @@ mod tests {
 
     #[test]
     fn refused_open_validates_before_any_managed_write_and_valid_open_still_works() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        let mut registry = Registry {
-            workspace: Workspace {
-                roots: vec![root.clone()],
-                max_input: 4096,
-                max_output: 4096,
-            },
-            entries: indexmap::IndexMap::new(),
-        };
+        let (_dir, mut registry) = fixture();
+        let root = registry.workspace.roots[0].clone();
         for bytes in [b"<svg><g></svg>".as_slice(), b"<x:svg/>"] {
             let original = root.join("fixture.svg");
             std::fs::write(&original, bytes).unwrap();

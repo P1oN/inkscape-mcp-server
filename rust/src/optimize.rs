@@ -82,9 +82,9 @@ fn mutate(
         }
     }
     let before = xml::serialize(document).len();
-    let reported = analysis::counts_with(root.clone(), precision, keep);
-    let mut refs = analysis::references(root.clone());
+    let mut refs = analysis::references(root.clone())?;
     refs.extend(keep.iter().cloned());
+    let reported = analysis::counts_with(root.clone(), precision, &refs);
     let required: HashSet<String> = elements(root.clone())
         .iter()
         .filter_map(|n| n.get_property_no_ns("id"))
@@ -291,6 +291,16 @@ pub fn apply(registry: &Registry, tool: &str, args: &Value) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keep_resources_referenced_through_escaped_css_and_encoded_fragments() {
+        let mut doc = xml::parse(
+            br#"<svg><defs><linearGradient id="grad"/><mask id="m"/></defs><rect style="fill:u\72l('#grad');mask:URL('#%6d')"/></svg>"#,
+            4096,
+        ).unwrap();
+        mutate(&mut doc, 2, &HashSet::new(), 4096).unwrap();
+        let result = doc.to_string();
+        assert!(result.contains("id=\"grad\"") && result.contains("id=\"m\""));
+    }
     #[test]
     fn namespace_cleanup_preserves_used_prefixes_references_and_idempotence() {
         let mut doc=xml::parse(br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:i="http://www.inkscape.org/namespaces/inkscape" xmlns:x="http://www.w3.org/1999/xlink" xmlns:a="urn:unused"><defs><g id="target"/></defs><use x:href="#target" x="2.675"/><g/><rect i:label="kept" width="10"/></svg>"##,4096).unwrap();

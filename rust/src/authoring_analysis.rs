@@ -370,8 +370,9 @@ pub fn analyze(nodes: &[Node], roles: &[(String, String)]) -> Value {
                 }
             }
         }
-        let mut referenced = crate::optimization_analysis::references(nodes[0].clone());
-        let mut reference_uncertain = false;
+        let references = crate::optimization_analysis::references(nodes[0].clone());
+        let mut reference_uncertain = references.is_err();
+        let mut referenced = references.unwrap_or_default();
         let url = regex::Regex::new(r##"(?i)url\(\s*['\"]?#([^'\")\s]+)"##).unwrap();
         for node in nodes {
             let text = crate::inspect::own_text(node);

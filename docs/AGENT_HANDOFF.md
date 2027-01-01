@@ -1,5 +1,35 @@
 # Agent handoff — current status
 
+## Headless document integrity — 2027-01-01
+
+The [headless edit decision](adr/headless-document-integrity.md) covers typed
+document origins, staged object lookup, local SVG references and shared commit
+logic. Reload now reads a real workspace `document.svg`, refuses lost sources
+and verifies directory ownership before publishing or rolling back each file.
+The [STDIO regression](../rust/tests/protocol_wire.rs) follows a reload through
+an ordered batch, save, validation and byte-exact restore. Manager regression
+coverage also checks rejection of a different component or channel after review.
+
+The two-server startup and preview-retention cases already passed on `7a4a896`.
+The same synthetic STDIO checks use a stub PNG exporter. They cover a second
+process starting during the after-preview and pruning three pairs down to one.
+These checks do not exercise Inkscape's native UI or a signed installation.
+
+Local debug STDIO timings on 5,000 rectangles, median milliseconds over five
+requests after one warm-up per case. Each row is one `apply_edits` call with
+unchanged blue fills. All cases preserved working bytes and left history empty.
+
+| Targets and edits | `7a4a896` | Indexed |
+| --- | ---: | ---: |
+| Last 64 IDs, 64 edits | 89.48 | 13.35 |
+| Last 64 IDs, one edit | 36.07 | 10.43 |
+| First 64 IDs, one edit | 7.72 | 10.21 |
+| Last ID, one edit | 7.94 | 8.50 |
+
+Duplicate detection visits the full tree even for IDs near the beginning.
+The timing excludes rendering and publication and does not predict end-to-end
+latency for edits that change the document.
+
 ## Working copies and Manager updates — 2026-12-12
 
 Headless edits, restore and recovery share a per-document directory lock. Startup

@@ -5,17 +5,13 @@ use crate::{
     structure, style, transaction,
 };
 use libxml::tree::{Document, Namespace, Node, NodeType};
-use regex::Regex;
+
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::LazyLock,
-};
+use std::collections::{HashMap, HashSet};
 
 use inkscape_mcp_rust::helper_svg::affine::{IDENTITY, Matrix};
 pub(crate) use inkscape_mcp_rust::helper_svg::affine::{general, inverse, multiply, parse};
 const INK: &str = "http://www.inkscape.org/namespaces/inkscape";
-static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"url\(\s*['"]?#([^\s)'"]+)"#).unwrap());
 fn chain(mut node: Node) -> Vec<Node> {
     let mut nodes = vec![node.clone()];
     while let Some(parent) = node.get_parent().filter(Node::is_element_node) {
@@ -46,20 +42,6 @@ pub(crate) fn composed(node: Node) -> Result<Matrix, String> {
         )?;
     }
     Ok(result)
-}
-pub(crate) fn references(node: &Node) -> HashSet<String> {
-    let mut refs = HashSet::new();
-    for ((key, _), value) in node.get_properties_ns() {
-        if matches!(key.as_str(), "href" | "connection-start" | "connection-end")
-            && let Some(id) = value.strip_prefix('#')
-        {
-            refs.insert(id.to_owned());
-        }
-        for c in URL.captures_iter(&value) {
-            refs.insert(c[1].to_owned());
-        }
-    }
-    refs
 }
 pub struct Mutation {
     id: String,
@@ -155,12 +137,13 @@ impl Mutation {
             .filter_map(|n| n.get_property_no_ns("id"))
             .filter(|id| !id.is_empty())
             .collect::<HashSet<_>>();
-        if nodes
+        for n in nodes
             .iter()
             .filter(|n| !subtree_pointers.contains(&(n.node_ptr() as usize)))
-            .any(|n| !references(n).is_disjoint(&ids))
         {
-            return Err("external references to moved subtree may change appearance".into());
+            if !crate::identity::references(n)?.is_disjoint(&ids) {
+                return Err("external references to moved subtree may change appearance".into());
+            }
         }
         composed(node.clone())?;
         let old_matrix = composed(old)?;

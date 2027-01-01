@@ -102,7 +102,7 @@ pub(crate) fn input(
         workspace,
         entry.root,
         &entry.working(),
-        Path::new(&entry.source),
+        entry.source.origin(),
     )
 }
 pub(crate) fn input_source(
@@ -414,7 +414,9 @@ fn call_source(
         )
     } else {
         let basename = name(
-            Path::new(&entry.source)
+            entry
+                .source
+                .origin()
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("document"),
@@ -439,7 +441,7 @@ fn call_source(
         &registry.workspace,
         entry.root,
         source,
-        Path::new(&entry.source),
+        entry.source.origin(),
     )?;
     let frame = if capture {
         Some(crate::frames::plan(registry, entry, args)?)

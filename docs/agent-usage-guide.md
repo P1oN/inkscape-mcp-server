@@ -130,6 +130,12 @@ The generative flow (E14). All writes land on a **working copy**, never the orig
    For a gradient, use `set_fill(doc_id, [object_id], color="url(#gradient-id)")` after defining it.
    `replace_color` / `apply_palette` recolor document-wide.
 
+   Target IDs must be unique. If a style or transform edit reports an ambiguous ID,
+   use `validate_document` to locate duplicates and repair the source before retrying.
+   When renaming a gradient, `rename_object` updates local CSS references including
+   `url('#paint')` and `URL(#paint)`. A stylesheet can also select an object by ID.
+   Prepare documents with stylesheets before changing IDs.
+
    **Batch several edits in one call.** `apply_edits(doc_id, edits)` applies an ordered list (≤ 64) of
    **typed** edits — a discriminated union over the DOM ops (each tagged by an `op` field, e.g.
    `{"op": "create_rect", …}`, `{"op": "set_fill", …}`, `{"op": "move_object", …}`) — through the
@@ -189,12 +195,18 @@ are never touched:
   nothing happened, so nothing clutters the history.
 - **Undo / restore.** `create_snapshot` checkpoints on demand; `list_snapshots` browses the history;
   `restore_snapshot(doc_id, snapshot_id)` rolls the working copy back to any indexed snapshot.
-  `reload_document(doc_id)` re-reads the working copy from disk (e.g. after an external/live edit).
+  `reload_document(doc_id)` checkpoints the working copy and reads the source again.
+  For an opened file this is its workspace path, even when the file is named
+  `document.svg`. For a live capture this is the saved SVG. If the source disappears
+  or becomes a symlink, reload refuses and keeps the checkpoint and working edits.
+  A document made with `create_document` reloads from its initial contents.
 - **Retention.** Snapshot, verified preview and live-frame retention uses an **explicit** sweep (boot-time +
   the `prune_snapshots` tool). Automatic operation previews expire with their records
   when their recorded hashes match and no retained record refers to them. Older
   previews without hashes, user exports and untracked files are preserved. Large
   cleanups may need another pass after the 256 MiB preview verification budget.
+  The default 100 MiB output limit lets a pair fit in one pass. With a raised
+  limit, a single pair over 256 MiB stays deferred even on a fresh pass.
   In long sessions, prune before the snapshot index reaches 10,000 entries or its
   configured byte limit. Edits do not run implicit cleanup.
 

@@ -2,7 +2,7 @@
 use crate::{
     arguments, create,
     document::{Registry, elements},
-    duplicate, reparent, structure, style, transaction, xml,
+    duplicate, identity, structure, style, transaction, xml,
 };
 use libxml::tree::{Document, Node, NodeType};
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ pub(crate) fn guard(source_document: &Document, source: &Node) -> Result<(), Str
         .filter_map(|n| n.get_property_no_ns("id"))
         .collect();
     for n in &nodes {
-        if !reparent::references(n).is_subset(&ids) {
+        if !identity::references(n)?.is_subset(&ids) {
             return Err(
                 "placement requires referenced definitions inside the source subtree".into(),
             );

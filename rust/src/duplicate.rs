@@ -9,13 +9,7 @@ use libxml::{
     tree::{Document, Node, NodeType},
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::LazyLock,
-};
-static QUOTED: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r#"['"]#([^'"]+)['"]"#).unwrap());
-
+use std::collections::{HashMap, HashSet};
 /// Raw copies remain uniquely owned until attachment transfers them to the DOM.
 struct Copy(bindings::xmlNodePtr);
 impl Drop for Copy {
@@ -77,6 +71,12 @@ pub(crate) fn validate_copy(document: &Document, target: &Node) -> Result<(), St
         .iter()
         .filter_map(|n| n.get_property_no_ns("id"))
         .collect::<HashSet<_>>();
+    // A clone must not guess whether a duplicated ID belongs to this subtree
+    // or another definition elsewhere in the source document.
+    let index = crate::object_index::ObjectIndex::new(document, None)?;
+    for id in old_ids.iter().filter(|id| !id.is_empty()) {
+        index.get(id)?;
+    }
     for node in &subtree {
         for key in ["begin", "end", "aria-labelledby", "aria-describedby"] {
             if node.get_property_no_ns(key).is_some_and(|value| {
@@ -95,12 +95,6 @@ pub(crate) fn validate_copy(document: &Document, target: &Node) -> Result<(), St
             }
         }
         for (key, value) in node.get_properties() {
-            if QUOTED
-                .captures_iter(&value)
-                .any(|c| old_ids.contains(&c[1]))
-            {
-                return Err("duplicate cannot safely preserve quoted paint references".into());
-            }
             if matches!(key.as_str(), "fill" | "stroke")
                 && value.starts_with('#')
                 && old_ids.contains(&value[1..])
@@ -158,7 +152,7 @@ pub(crate) fn insert_copy(
     {
         return Err("subtree namespace reconciliation failed".into());
     }
-    remint(document, &mut cloned, &top, &token, existing, mapping)?;
+    remint(&mut cloned, &top, &token, existing, mapping)?;
     let mut anchor = cloned.clone();
     for tail in &mut tails {
         anchor = append_after(&anchor, tail)?;
@@ -186,7 +180,7 @@ pub(crate) fn append_asset(
     let mut cloned = parent
         .get_last_child()
         .ok_or("subtree copy insertion failed")?;
-    remint(document, &mut cloned, &top, &token, existing, mapping)?;
+    remint(&mut cloned, &top, &token, existing, mapping)?;
     // Preserve the source subtree's tail, as copy.deepcopy/lxml append do.
     let mut next = source.get_next_sibling();
     while let Some(tail) = next.filter(|n| {
@@ -205,7 +199,6 @@ pub(crate) fn append_asset(
     Ok((cloned, top))
 }
 fn remint(
-    document: &Document,
     cloned: &mut Node,
     top: &str,
     token: &str,
@@ -234,7 +227,7 @@ fn remint(
         node.set_property("id", &candidate)
             .map_err(|_| "identity edit failed")?;
     }
-    identity::rewrite_references(document, &mut clone_nodes, &mapping)?;
+    identity::rewrite_references(&mut clone_nodes, &mapping)?;
     Ok(())
 }
 pub struct Mutation {
@@ -262,11 +255,7 @@ impl Mutation {
             .get_root_element()
             .ok_or("document could not be parsed safely")?;
         let nodes = elements(root);
-        let target = nodes
-            .iter()
-            .find(|n| n.get_property_no_ns("id").as_ref() == Some(&self.id))
-            .cloned()
-            .ok_or("object id not found in document")?;
+        let target = crate::object_index::ObjectIndex::from_nodes(&nodes).get(&self.id)?;
         if !target.get_parent().is_some_and(|p| p.is_element_node()) {
             return Err(format!(
                 "object {} cannot be duplicated (it is the document root)",
@@ -316,6 +305,51 @@ pub fn apply(registry: &Registry, args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_refuses_ambiguous_descendant_ids_before_reminting() {
+        for (inside, outside) in [
+            ("<linearGradient id='p'/>", ""),
+            ("", "<linearGradient id='p'/>"),
+        ] {
+            let source = format!(
+                r#"<svg><g id="g"><linearGradient id="p"/>{inside}<rect fill="url('#p')"/></g>{outside}</svg>"#
+            );
+            let mut doc = crate::xml::parse(source.as_bytes(), 4096).unwrap();
+            let before = crate::xml::serialize(&doc);
+            let op = Mutation::build(&json!({"object_id":"g","new_id":"clone"})).unwrap();
+            assert_eq!(
+                op.mutate(&mut doc).unwrap_err(),
+                "ambiguous object id in document"
+            );
+            assert_eq!(before, crate::xml::serialize(&doc));
+        }
+    }
+    #[test]
+    fn copy_rewrites_only_its_own_quoted_and_escaped_references() {
+        let mut doc=crate::xml::parse(br#"<svg><g id="g"><linearGradient id="p"/><rect style="fill:URL('#p');stroke:u\72l('#p')"/></g></svg>"#,4096).unwrap();
+        Mutation::build(&json!({"object_id":"g","new_id":"copy"}))
+            .unwrap()
+            .mutate(&mut doc)
+            .unwrap();
+        let groups = doc.get_root_element().unwrap().get_child_elements();
+        let original = groups[0].get_child_elements();
+        let cloned = groups[1].get_child_elements();
+        assert_eq!(
+            original[1].get_property_no_ns("style").unwrap(),
+            r"fill:URL('#p');stroke:u\72l('#p')"
+        );
+        let id = cloned[0].get_property_no_ns("id").unwrap();
+        assert_ne!(id, "p");
+        assert_eq!(
+            cloned[1]
+                .get_property_no_ns("style")
+                .unwrap()
+                .matches(&format!("#{id}"))
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn root_id_collisions_retry_boundedly_and_explicit_ids_still_refuse() {
         let mut existing = HashSet::from(["r-000001".into()]);

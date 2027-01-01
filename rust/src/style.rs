@@ -1,9 +1,7 @@
 //! Native style kernel; validation is eager and mutation stays in the shared transaction.
 
-use crate::{
-    document::{Registry, elements},
-    transaction,
-};
+use crate::{document::Registry, object_index::ObjectIndex, transaction};
+use cssparser::{Parser, Token};
 use indexmap::IndexMap;
 use libxml::tree::{Document, Node};
 use regex::Regex;
@@ -18,9 +16,6 @@ static PAINT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LENGTH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]*\.?[0-9]+(?:px|pt|pc|mm|cm|in|em|ex|rem|%)?$").unwrap());
-static STYLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*([^:;]+?)\s*:\s*([^;]+?)\s*(?:;|$)").unwrap());
-
 pub fn python_repr(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
         '"'
@@ -120,12 +115,117 @@ fn opacity(value: f64) -> Result<String, String> {
     format_num(value)
 }
 
-pub fn declarations(node: &Node) -> IndexMap<String, String> {
-    let mut declarations = IndexMap::new();
-    for capture in STYLE.captures_iter(&node.get_property_no_ns("style").unwrap_or_default()) {
-        declarations.insert(capture[1].trim().to_lowercase(), capture[2].trim().into());
+const INVALID_STYLE: &str = "cannot safely edit unsupported inline CSS";
+struct Declaration {
+    value: std::ops::Range<usize>,
+    important: bool,
+}
+
+/// Keep byte spans into the original declaration list. In particular, quoted
+/// strings and nested functions may contain semicolons. Only the winning
+/// declaration's value is replaced, preserving other declarations verbatim.
+fn inline(raw: &str) -> Result<IndexMap<String, Declaration>, &'static str> {
+    if raw.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+        return Err(INVALID_STYLE);
     }
-    declarations
+    let mut parser = Parser::new(raw);
+    parser.set_nested_block_limit(32);
+    let mut result = IndexMap::<String, Declaration>::new();
+    while let Some((_, token)) = component(&mut parser)? {
+        let name = match token {
+            Token::Semicolon => continue,
+            Token::Ident(name) if name.starts_with("--") => name.to_string(),
+            Token::Ident(name) => name.to_ascii_lowercase(),
+            _ => return Err(INVALID_STYLE),
+        };
+        parser.expect_colon().map_err(|_| INVALID_STYLE)?;
+        let mut value = None;
+        let mut important = false;
+        while let Some((start, token)) = component(&mut parser)? {
+            match token {
+                Token::Semicolon => break,
+                Token::Delim('!') if !important => {
+                    parser
+                        .expect_ident_matching("important")
+                        .map_err(|_| INVALID_STYLE)?;
+                    important = true;
+                }
+                _ if important => return Err(INVALID_STYLE),
+                _ => {
+                    let end = parser.position().byte_index();
+                    value.get_or_insert(start..end).end = end;
+                }
+            }
+        }
+        let Some(value) = value else {
+            if name.starts_with("--") {
+                continue;
+            }
+            return Err(INVALID_STYLE);
+        };
+        if important || result.get(&name).is_none_or(|old| !old.important) {
+            result.insert(name, Declaration { value, important });
+        }
+    }
+    Ok(result)
+}
+
+// CSS readers accept implicit string, comment and block termination at EOF.
+// Appending a property in that state could silently swallow the new edit.
+fn component<'a>(parser: &mut Parser<'a>) -> Result<Option<(usize, Token<'a>)>, &'static str> {
+    loop {
+        let start = parser.position();
+        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
+            return Ok(None);
+        };
+        let source = parser.slice_from(start);
+        match &token {
+            Token::WhiteSpace(_) => continue,
+            Token::Comment(_) if source.ends_with("*/") && source.len() >= 4 => continue,
+            Token::Comment(_) => return Err(INVALID_STYLE),
+            Token::QuotedString(_) | Token::UnquotedUrl(_) => {
+                let close = if matches!(token, Token::QuotedString(_)) {
+                    &source[..1]
+                } else {
+                    ")"
+                };
+                let Some(body) = source.get(1..).and_then(|s| s.strip_suffix(close)) else {
+                    return Err(INVALID_STYLE);
+                };
+                if body.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+                    return Err(INVALID_STYLE);
+                }
+            }
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let end = parser
+                    .parse_nested_block(|inner| {
+                        inner.expect_no_error_token()?;
+                        Ok::<_, cssparser::ParseError<()>>(inner.position())
+                    })
+                    .map_err(|_| INVALID_STYLE)?;
+                if parser.position() == end {
+                    return Err(INVALID_STYLE);
+                }
+            }
+            _ if token.is_parse_error() => return Err(INVALID_STYLE),
+            _ => (),
+        }
+        return Ok(Some((start.byte_index(), token)));
+    }
+}
+
+pub(crate) fn parse_declarations(raw: &str) -> Result<IndexMap<String, String>, &'static str> {
+    Ok(inline(raw)?
+        .into_iter()
+        .map(|(name, declaration)| (name, raw[declaration.value].to_owned()))
+        .collect())
+}
+
+pub fn declarations(node: &Node) -> Result<IndexMap<String, String>, &'static str> {
+    parse_declarations(&node.get_property_no_ns("style").unwrap_or_default())
 }
 
 fn set_property(
@@ -134,34 +234,50 @@ fn set_property(
     value: &str,
     compare_color: bool,
 ) -> Result<(), String> {
-    let properties = declarations(node);
-    let current = properties
-        .get(property)
-        .cloned()
-        .or_else(|| node.get_property_no_ns(property));
-    if current.as_ref().is_some_and(|current| {
+    update_property(node, property, value, |current| {
         if compare_color {
             color_key(current) == color_key(value)
         } else {
             current == value
         }
-    }) {
-        return Ok(());
-    }
-    write_property(node, property, value)
+    })
 }
 
+/// An equal presentation attribute can still lose to a stylesheet rule.
+/// Callers such as set_font explicitly require an inline declaration.
 pub(crate) fn write_property(node: &mut Node, property: &str, value: &str) -> Result<(), String> {
-    let mut properties = declarations(node);
-    properties.insert(property.into(), value.into());
-    let serialized = properties
-        .iter()
-        .map(|(key, value)| format!("{key}:{value}"))
-        .collect::<Vec<_>>()
-        .join(";");
-    node.set_property("style", &serialized)
+    update_property(node, property, value, |_| false)
+}
+
+fn update_property(
+    node: &mut Node,
+    property: &str,
+    value: &str,
+    already_set: impl FnOnce(&str) -> bool,
+) -> Result<(), String> {
+    let mut raw = node.get_property_no_ns("style").unwrap_or_default();
+    let properties = inline(&raw)?;
+    let declaration = properties.get(property);
+    let attribute = node.get_property_no_ns(property);
+    let current = declaration
+        .map(|d| &raw[d.value.clone()])
+        .or(attribute.as_deref());
+    if current.is_some_and(already_set) {
+        return Ok(());
+    }
+    if let Some(d) = declaration {
+        raw.replace_range(d.value.clone(), value);
+    } else {
+        if !raw.is_empty() {
+            raw.push(';');
+        }
+        raw.push_str(property);
+        raw.push(':');
+        raw.push_str(value);
+    }
+    node.set_property("style", &raw)
         .map_err(|_| "style edit failed")?;
-    if node.get_property_no_ns(property).is_some() {
+    if attribute.is_some() {
         node.remove_property_no_ns(property)
             .map_err(|_| "style edit failed")?;
     }
@@ -258,23 +374,21 @@ impl Mutation {
     }
 
     pub fn mutate(&self, document: &mut Document) -> Result<String, String> {
+        let only = match self.ids.as_slice() {
+            [id] => Some(id.as_str()),
+            _ => None,
+        };
+        self.mutate_indexed(&ObjectIndex::new(document, only)?)
+    }
+
+    pub(crate) fn mutate_indexed(&self, index: &ObjectIndex) -> Result<String, String> {
         if self.ids.is_empty() {
             return Err("no target object ids supplied".into());
         }
-        let root = document
-            .get_root_element()
-            .ok_or("document could not be parsed safely")?;
-        let nodes = elements(root);
         let mut targets = self
             .ids
             .iter()
-            .map(|id| {
-                nodes
-                    .iter()
-                    .find(|n| n.get_property_no_ns("id").as_ref() == Some(id))
-                    .cloned()
-                    .ok_or("object id not found in document".to_string())
-            })
+            .map(|id| index.get(id))
             .collect::<Result<Vec<_>, _>>()?;
         for target in &mut targets {
             for (name, value, compare) in &self.properties {
@@ -304,6 +418,64 @@ pub fn apply(registry: &Registry, tool: &str, arguments: &Value) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edits_only_the_winning_inline_value_and_preserves_unrelated_bytes() {
+        for (raw, expected) in [
+            (
+                "font-family:'A;B';fill:blue;--Accent:green;stroke:var(--Accent)",
+                "font-family:'A;B';fill:red;--Accent:green;stroke:var(--Accent)",
+            ),
+            (
+                r"/*;*/ F\69ll : /*keep*/var(--x, rgb(0,0,0)) !IMPORTANT;fill:blue;",
+                r"/*;*/ F\69ll : /*keep*/red !IMPORTANT;fill:blue;",
+            ),
+            (
+                "stroke:url(data:a;b);--К:var(--Accent);fill:blue /* tail */",
+                "stroke:url(data:a;b);--К:var(--Accent);fill:red /* tail */",
+            ),
+            (
+                "--x:';fill:blue;';stroke:blue",
+                "--x:';fill:blue;';stroke:blue;fill:red",
+            ),
+        ] {
+            let mut d = crate::xml::parse(br#"<svg id="r"/>"#, 4096).unwrap();
+            let mut root = d.get_root_element().unwrap();
+            root.set_property("style", raw).unwrap();
+            let m =
+                Mutation::build("set_fill", &json!({"object_ids":["r"],"color":"red"})).unwrap();
+            m.mutate(&mut d).unwrap();
+            assert_eq!(root.get_property_no_ns("style").as_deref(), Some(expected));
+            let after = crate::xml::serialize(&d);
+            m.mutate(&mut d).unwrap();
+            assert_eq!(crate::xml::serialize(&d), after);
+            assert_eq!(declarations(&root).unwrap()["fill"], "red");
+        }
+    }
+
+    #[test]
+    fn unsupported_inline_syntax_is_not_silently_dropped() {
+        for raw in [
+            "fill:blue;broken",
+            "stroke:blue\\",
+            "fill:blue;/*",
+            "fill:blue;stroke:var(--x",
+            "font-family:'Aa",
+            "fill:url(#a",
+            "fill:url(a b)",
+            "fill:green !broken",
+        ] {
+            let mut d = crate::xml::parse(br#"<svg id="r"/>"#, 4096).unwrap();
+            d.get_root_element()
+                .unwrap()
+                .set_property("style", raw)
+                .unwrap();
+            let before = crate::xml::serialize(&d);
+            let m =
+                Mutation::build("set_fill", &json!({"object_ids":["r"],"color":"red"})).unwrap();
+            assert!(m.mutate(&mut d).is_err(), "{raw}");
+            assert_eq!(crate::xml::serialize(&d), before);
+        }
+    }
 
     #[test]
     fn foreign_paint_and_style_attributes_do_not_affect_edits_or_noops() {

@@ -41,7 +41,7 @@ pub(crate) fn query_source(
     timeout: Duration,
 ) -> Result<HashMap<String, Box4>, String> {
     let binary = process::inkscape_binary().ok_or("inkscape engine unavailable")?;
-    let input = render::input_source(workspace, entry.root, source, Path::new(&entry.source))?;
+    let input = render::input_source(workspace, entry.root, source, entry.source.origin())?;
     let temporary = tempfile::Builder::new()
         .prefix("imcp-query-")
         .tempdir()

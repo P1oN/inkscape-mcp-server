@@ -5,8 +5,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-static DECL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*([^:;]+?)\s*:\s*([^;]+?)\s*(?:;|$)").unwrap());
 static NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)").unwrap());
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
@@ -20,9 +18,15 @@ fn declarations(node: &Node) -> indexmap::IndexMap<String, String> {
 }
 
 pub fn parse_declarations(raw: &str) -> indexmap::IndexMap<String, String> {
-    DECL.captures_iter(raw)
-        .map(|c| (c[1].trim().to_lowercase(), c[2].trim().to_owned()))
-        .collect()
+    // Inspection is best effort. Preserve readable siblings of malformed
+    // declarations. Writers and dimension checks always use the strict parser.
+    crate::style::parse_declarations(raw).unwrap_or_else(|_| {
+        static DECL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\s*([^:;]+?)\s*:\s*([^;]+?)\s*(?:;|$)").unwrap());
+        DECL.captures_iter(raw)
+            .map(|c| (c[1].trim().to_lowercase(), c[2].trim().to_owned()))
+            .collect()
+    })
 }
 
 pub(crate) fn layer(node: &Node) -> bool {

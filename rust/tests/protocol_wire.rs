@@ -181,3 +181,76 @@ fn stateless_complete_results_preserve_legacy_payloads() {
     let root = tempfile::tempdir().unwrap();
     assert_eq!(exercise(root.path(), true), exercise(root.path(), false));
 }
+
+#[test]
+fn source_reload_batch_save_and_restore_keep_the_same_document() {
+    let root = tempfile::tempdir().unwrap();
+    let mut wire = Wire::start(root.path());
+    let mut id = 0;
+    let mut call = |name: &str, arguments: Value| {
+        id += 1;
+        let mut response = wire.request(
+            id,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+            true,
+        );
+        assert!(response.get("error").is_none(), "{name}: {response}");
+        assert_ne!(response["result"]["isError"], true, "{name}: {response}");
+        response["result"]["structuredContent"].take()
+    };
+    let source = root.path().join("document.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+    let doc = call("open_document", json!({"path":"document.svg"}))["doc_id"].clone();
+    let refreshed = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+        <defs><linearGradient id="paint"><stop stop-color="red"/></linearGradient></defs>
+        <rect id="panel" width="10" height="10" style="fill:url('#paint');--Accent:green;stroke:var(--Accent)"/>
+    </svg>"##;
+    std::fs::write(&source, refreshed).unwrap();
+    let args = json!({"doc_id":doc});
+    call("reload_document", args.clone());
+    let edited = call(
+        "apply_edits",
+        json!({"doc_id":doc,"edits":[
+            {"op":"set_opacity","object_ids":["panel"],"opacity":0.5},
+            {"op":"rename_object","object_id":"paint","new_id":"sky"},
+            {"op":"rename_object","object_id":"panel","new_id":"card"},
+            {"op":"set_stroke","object_ids":["card"],"width":"2"}
+        ]}),
+    );
+    assert_eq!(edited["changed"], true);
+    assert_eq!(
+        call("list_snapshots", args)["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let saved = call(
+        "save_document_as",
+        json!({"doc_id":doc,"dest_path":"edited.svg"}),
+    );
+    assert_eq!(saved["post_validation"]["ok"], true, "{saved}");
+    let text = std::fs::read_to_string(root.path().join("edited.svg")).unwrap();
+    for preserved in [
+        "#sky",
+        "--Accent:green",
+        "var(--Accent)",
+        "stroke-width:2",
+        "opacity:0.5",
+    ] {
+        assert!(text.contains(preserved), "{text}");
+    }
+    assert!(!text.contains("#paint"));
+    call(
+        "restore_snapshot",
+        json!({"doc_id":doc,"snapshot_id":edited["snapshot_id"]}),
+    );
+    call(
+        "save_document_as",
+        json!({"doc_id":doc,"dest_path":"restored.svg"}),
+    );
+    for path in [source, root.path().join("restored.svg")] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), refreshed);
+    }
+}

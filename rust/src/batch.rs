@@ -2,7 +2,8 @@
 
 use crate::{
     canvas, create, delete, document::Registry, duplicate, fragment, gradient, group, identity,
-    recolor, reparent, repeat, structure, style, text, tile, transaction, transform, use_object,
+    object_index::ObjectIndex, recolor, reparent, repeat, structure, style, text, tile,
+    transaction, transform, use_object,
 };
 use serde_json::{Value, json};
 
@@ -25,10 +26,12 @@ enum Mutation {
     Repeat(repeat::Mutation),
     Fragment(fragment::Mutation),
 }
+
 impl Mutation {
     fn mutate(
         &self,
         document: &mut libxml::tree::Document,
+        index: Option<&ObjectIndex>,
         max_bytes: usize,
     ) -> Result<String, String> {
         match self {
@@ -45,9 +48,15 @@ impl Mutation {
             Self::Delete(m) => m.mutate(document),
             Self::Identity(m) => m.mutate(document),
             Self::Canvas(m) => m.mutate(document),
-            Self::Style(m) => m.mutate(document),
+            Self::Style(m) => match index {
+                Some(index) => m.mutate_indexed(index),
+                None => m.mutate(document),
+            },
             Self::Text(m) => m.mutate(document),
-            Self::Transform(m) => m.mutate(document),
+            Self::Transform(m) => match index {
+                Some(index) => m.mutate_indexed(index),
+                None => m.mutate(document),
+            },
             Self::Recolor(m) => m.mutate(document),
         }
     }
@@ -152,11 +161,23 @@ pub(crate) fn apply_named(
         risk,
         crate::arguments::string(arguments, "approval_token")?,
         |document| {
+            let mut index = None;
             let mut summaries = Vec::new();
             for (name, mutation) in operations.iter().zip(&mutations) {
+                // Only these attribute edits preserve every indexed ID and node.
+                // Drop handles before any other kernel can unlink a subtree.
+                if mutations.len() > 1
+                    && matches!(mutation, Mutation::Style(_) | Mutation::Transform(_))
+                {
+                    if index.is_none() {
+                        index = Some(ObjectIndex::new(document, None)?);
+                    }
+                } else {
+                    index = None;
+                }
                 summaries.push(format!(
                     "{name}: {}",
-                    mutation.mutate(document, registry.workspace.max_input)?
+                    mutation.mutate(document, index.as_ref(), registry.workspace.max_input)?
                 ));
             }
             Ok(format!(
@@ -169,4 +190,119 @@ pub(crate) fn apply_named(
     result["edit_count"] = json!(edits.len());
     result["risk_class"] = json!(risk);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_index::BUILDS;
+
+    fn fixture(svg: &[u8]) -> (tempfile::TempDir, Registry, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source.svg"), svg).unwrap();
+        let mut registry = Registry {
+            workspace: crate::workspace::Workspace {
+                roots: vec![dir.path().canonicalize().unwrap()],
+                max_input: 100_000,
+                max_output: 100_000,
+            },
+            entries: indexmap::IndexMap::new(),
+        };
+        let opened = registry.open(&json!({"path":"source.svg"})).unwrap();
+        (dir, registry, opened["doc_id"].as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn maximum_style_batch_builds_one_index_per_request_and_no_history_for_noops() {
+        let svg = br#"<svg><rect id="r" fill="red"/><rect id="s" fill="red"/></svg>"#;
+        let (dir, registry, id) = fixture(svg);
+        let edits = vec![json!({"op":"set_fill","object_ids":["r","s"],"color":"red"}); 64];
+        let args = json!({"doc_id":id,"edits":edits});
+        BUILDS.set(0);
+        for count in 1..=2 {
+            let result = apply(&registry, &args).unwrap();
+            assert_eq!(result["changed"], false);
+            assert_eq!(result["edit_count"], 64);
+            assert_eq!(BUILDS.get(), count);
+        }
+        let entry = &registry.entries[&id];
+        assert_eq!(
+            std::fs::read(dir.path().join(entry.working())).unwrap(),
+            svg
+        );
+        for name in ["operations", "snapshots"] {
+            assert_eq!(
+                std::fs::read_dir(dir.path().join(entry.directory()).join(name))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn rebuild_after_rename_delete_and_reuse_of_id() {
+        let svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect id="r" width="1" height="1"/></svg>"#;
+        let (dir, registry, id) = fixture(svg);
+        let args = json!({"doc_id":id,"approval_token":"approved","edits":[
+            {"op":"set_fill","object_ids":["r"],"color":"red"},
+            {"op":"rename_object","object_id":"r","new_id":"s"},
+            {"op":"move_object","object_id":"s","dx":1,"dy":2},
+            {"op":"delete_object","object_ids":["s"]},
+            {"op":"create_rect","object_id":"s","x":0,"y":0,"width":4,"height":5},
+            {"op":"set_fill","object_ids":["s"],"color":"blue"},
+            {"op":"move_object","object_id":"s","dx":3,"dy":4}
+        ]});
+        let result = apply(&registry, &args).unwrap();
+        assert_eq!(result["changed"], true);
+        let entry = &registry.entries[&id];
+        assert_eq!(
+            transaction::list_snapshots(&registry, entry).unwrap().len(),
+            1
+        );
+        let bytes = std::fs::read(dir.path().join(entry.working())).unwrap();
+        let document = crate::xml::parse(&bytes, 100_000).unwrap();
+        let index = ObjectIndex::new(&document, None).unwrap();
+        assert!(index.get("r").is_err());
+        let new = index.get("s").unwrap();
+        assert_eq!(new.get_property_no_ns("width").as_deref(), Some("4"));
+        assert_eq!(
+            new.get_property_no_ns("style").as_deref(),
+            Some("fill:blue")
+        );
+        assert_eq!(
+            new.get_property_no_ns("transform").as_deref(),
+            Some("translate(3,4)")
+        );
+    }
+
+    #[test]
+    fn ambiguous_targets_refuse_without_committing_earlier_edits() {
+        let svg = br#"<svg><rect id="r"/><g id="s"/><circle id="s"/></svg>"#;
+        let (dir, registry, id) = fixture(svg);
+        let single = json!({"op":"set_fill","object_ids":["s"],"color":"red"});
+        assert_eq!(
+            apply(&registry, &json!({"doc_id":id,"edits":[single]})).unwrap_err(),
+            "ambiguous object id in document"
+        );
+        let first = json!({"op":"set_fill","object_ids":["r"],"color":"red"});
+        for edit in [
+            json!({"op":"move_object","object_id":"s","dx":1,"dy":2}),
+            json!({"op":"set_opacity","object_ids":["r","s"],"opacity":0.5}),
+        ] {
+            let error = apply(&registry, &json!({"doc_id":id,"edits":[first,edit]})).unwrap_err();
+            assert_eq!(error, "ambiguous object id in document");
+        }
+        let entry = &registry.entries[&id];
+        assert_eq!(
+            std::fs::read(dir.path().join(entry.working())).unwrap(),
+            svg
+        );
+        assert!(
+            transaction::list_snapshots(&registry, entry)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

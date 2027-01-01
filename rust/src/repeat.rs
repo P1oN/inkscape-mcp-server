@@ -139,11 +139,10 @@ impl Mutation {
             .filter_map(|n| n.get_property_no_ns("id"))
             .collect::<HashSet<_>>();
         let subtree = elements(source.clone());
-        if subtree
-            .iter()
-            .any(|n| !affine::references(n).is_subset(&ids))
-        {
-            return Err("source contains unresolved references".into());
+        for n in &subtree {
+            if !identity::references(n)?.is_subset(&ids) {
+                return Err("source contains unresolved references".into());
+            }
         }
         let source_ids = subtree
             .iter()
