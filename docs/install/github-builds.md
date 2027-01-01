@@ -1,12 +1,26 @@
 # Download a GitHub build for Apple Silicon
 
-The current signed prerelease is
-[v0.1.7](https://github.com/P1oN/inkscape-mcp-server/releases/tag/v0.1.7).
-Download **Inkscape-MCP-Manager.dmg** for Apple Silicon macOS 15+ with Inkscape 1.4+,
-open the Manager, select clients/workspace, review installation, then reconnect clients.
-It includes an offline runtime. Developer ID Team `DN263AX69U`, Accepted Runtime,
-Manager and DMG notarizations, and final package/installer/update/concurrent-startup
-checks are recorded in [release evidence](../history/reports/v0.1.7-signed-release.md).
+Open [GitHub Releases](https://github.com/P1oN/inkscape-mcp-server/releases)
+and download **Inkscape-MCP-Manager.dmg** and **Inkscape-MCP-Manager.dmg.sha256**
+from the newest signed prerelease. Before opening the disk image, run this
+command in the folder containing both files.
+
+```sh
+shasum -a 256 -c Inkscape-MCP-Manager.dmg.sha256
+```
+
+Continue only if the command reports `Inkscape-MCP-Manager.dmg: OK`.
+The Manager includes an offline runtime for Apple Silicon macOS 15+ with
+Inkscape 1.4+. Open the Manager, select clients and a workspace, review
+installation, then reconnect clients.
+
+If the older v0.1.8 Manager reports `managed path is writable by other users`
+in `/Applications`, quit it and open a user-owned copy in `~/Applications`.
+See the [v0.1.8 workaround](macos-manager-distribution.md).
+
+Use the evidence attached to the selected release to check its build and signing
+identity. The [v0.1.7 verification record](../history/reports/v0.1.7-signed-release.md)
+documents an earlier build.
 Browser-quarantined installation on another Mac remains an outstanding acceptance gate.
 Source and component archives are advanced downloads; the commands below describe
 historical archive installation and CI artifacts.
@@ -149,9 +163,9 @@ did not select installed Rust 1.99.0. Preparation now explicitly selects the too
 that failure was repaired. Protected run `38158685812` now passes all four stages and
 publishes v0.1.6. Its exact source/build, notarization IDs, final hashes and outstanding
 host qualification are recorded in the [v0.1.6 ledger](../history/reports/v0.1.6-signed-release.md).
-The subsequent current-main run `38173489174` also passes all four stages and
-publishes v0.1.7; its exact identities, actual signed Claude discovery and remaining
-host gates are in the [current release ledger](../history/reports/v0.1.7-signed-release.md).
+Run `38173489174` passed all four stages and published v0.1.7. The
+[historical v0.1.7 ledger](../history/reports/v0.1.7-signed-release.md)
+records that build's identities, signed Claude discovery and remaining host checks.
 
 Choose a candidate whose `.github/workflows/` matches current main, and defer workflow
 changes until publication finishes. GitHub's release API requires workflow authorization

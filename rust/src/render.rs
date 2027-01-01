@@ -3,14 +3,15 @@ use crate::{
     arguments,
     document::{Entry, Registry},
     inspect, process,
-    workspace::Workspace,
+    workspace::{PublishError, Workspace},
     xml,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    io::Cursor,
+    fs::{File, Metadata},
+    io::{Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -221,58 +222,178 @@ pub fn call(registry: &Registry, tool: &str, args: &Value) -> Result<Value, Stri
     if tool == "compare_region" {
         return compare_region(registry, args);
     }
-    call_source(registry, tool, args, None, false, None)
+    call_source(registry, tool, args, None, false, Target::Direct)
 }
 
 pub(crate) fn print_profile(registry: &Registry, args: &Value) -> Result<Value, String> {
-    call_source(registry, "export_document", args, None, true, None)
+    call_source(
+        registry,
+        "export_document",
+        args,
+        None,
+        true,
+        Target::Direct,
+    )
+}
+
+enum Target<'a> {
+    Direct,
+    Comparison(&'a mut PendingArtifacts),
+    Batch {
+        pending: &'a mut PendingArtifacts,
+        input: &'a crate::engine_input::Prepared,
+        summary: &'a Value,
+    },
 }
 
 struct PendingArtifact {
     root: usize,
     path: PathBuf,
-    bytes: Vec<u8>,
+    length: usize,
+    data: tempfile::SpooledTempFile,
 }
-fn publish_pair(workspace: &Workspace, pending: &[PendingArtifact]) -> Result<(), String> {
-    for (index, artifact) in pending.iter().enumerate() {
-        if let Err(error) = workspace.atomic_create(artifact.root, &artifact.path, &artifact.bytes)
-        {
-            let mut recovery_required = false;
-            for published in &pending[..index] {
-                if workspace
-                    .read(published.root, &published.path, workspace.max_output)
-                    .is_ok_and(|bytes| bytes == published.bytes)
-                {
-                    if workspace
-                        .remove_file(published.root, &published.path)
-                        .is_err()
-                    {
-                        recovery_required = true;
-                    }
-                } else {
-                    recovery_required = true;
-                }
-            }
-            // Never remove the failing destination blindly: it may have existed
-            // before the attempt. An inspection failure also requires recovery.
-            recovery_required |=
-                !matches!(workspace.file_kind(artifact.root, &artifact.path), Ok(None));
-            return Err(if recovery_required {
-                format!(
-                    "comparison publication failed; inspect these artifacts before retrying: {} ({error})",
-                    serde_json::Value::Array(
-                        pending
-                            .iter()
-                            .map(|item| workspace.artifact_link(item.root, &item.path))
-                            .collect()
-                    )
-                )
-            } else {
-                error
-            });
+impl PendingArtifact {
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; self.length];
+        self.data
+            .rewind()
+            .and_then(|()| self.data.read_exact(&mut bytes))
+            .map_err(|_| "render staging unavailable")?;
+        Ok(bytes)
+    }
+}
+
+/// The small in-memory portion costs at most 8 MiB for 32 exports. Larger
+/// items use anonymous temporary files and are published one at a time.
+pub(crate) struct PendingArtifacts {
+    items: Vec<PendingArtifact>,
+    budget: u64,
+    total: u64,
+}
+impl PendingArtifacts {
+    pub(crate) fn new(budget: u64) -> Self {
+        Self {
+            items: Vec::new(),
+            budget,
+            total: 0,
         }
     }
-    Ok(())
+
+    fn stage(&mut self, root: usize, path: PathBuf, bytes: &[u8]) -> Result<(), String> {
+        let total = self
+            .total
+            .checked_add(bytes.len() as u64)
+            .ok_or("export output exceeds the supported range")?;
+        if total > self.budget {
+            return Err(format!(
+                "export batch output exceeded the byte budget mid-run ({total} > {} bytes)",
+                self.budget
+            ));
+        }
+        let mut data = tempfile::spooled_tempfile(256 * 1024);
+        data.write_all(bytes)
+            .map_err(|_| "render staging unavailable")?;
+        self.items.push(PendingArtifact {
+            root,
+            path,
+            length: bytes.len(),
+            data,
+        });
+        self.total = total;
+        Ok(())
+    }
+
+    pub(crate) fn export(
+        &mut self,
+        registry: &Registry,
+        args: &Value,
+        input: &crate::engine_input::Prepared,
+        summary: &Value,
+    ) -> Result<Value, String> {
+        let tool = if args["object_id"].is_null() {
+            "export_document"
+        } else {
+            "export_object"
+        };
+        call_source(
+            registry,
+            tool,
+            args,
+            None,
+            false,
+            Target::Batch {
+                pending: self,
+                input,
+                summary,
+            },
+        )
+    }
+
+    // Keep each inode pinned through the final check or rollback. Matching
+    // file contents alone do not identify the file this request published.
+    fn rollback(&mut self, workspace: &Workspace, published: &[(File, Metadata)]) -> bool {
+        let mut recovered = true;
+        for (item, (_, owned)) in self.items.iter_mut().zip(published) {
+            let unchanged = item.bytes().is_ok_and(|expected| {
+                workspace
+                    .read(item.root, &item.path, item.length)
+                    .is_ok_and(|bytes| bytes == expected)
+            });
+            if !unchanged
+                || workspace
+                    .check_written(item.root, &item.path, owned, true)
+                    .is_err()
+            {
+                recovered = false;
+            }
+        }
+        recovered
+    }
+
+    pub(crate) fn publish(&mut self, workspace: &Workspace) -> Result<u64, String> {
+        for item in &self.items {
+            workspace.check_artifact_path(item.root, &item.path)?;
+        }
+        let mut published = Vec::new();
+        let mut uncertain = false;
+        let result = (|| {
+            for item in &mut self.items {
+                let bytes = item.bytes()?;
+                let (handle, synced) = match workspace
+                    .atomic_create_tracked(item.root, &item.path, &bytes)
+                {
+                    Ok(handle) => (handle, true),
+                    Err(PublishError::DirectorySync(handle)) => (handle, false),
+                    Err(PublishError::BeforeRename(error)) => {
+                        uncertain = !matches!(workspace.file_kind(item.root, &item.path), Ok(None));
+                        return Err(error);
+                    }
+                };
+                let owned = handle.metadata().map_err(|_| {
+                    uncertain = true;
+                    "published file unavailable"
+                })?;
+                published.push((handle, owned));
+                if !synced {
+                    return Err("directory sync failed".into());
+                }
+            }
+            for (item, (_, owned)) in self.items.iter().zip(&published) {
+                workspace.verify_artifact(item.root, &item.path, owned)?;
+            }
+            Ok(self.total)
+        })();
+        result.map_err(|error| {
+            if !self.rollback(workspace, &published) || uncertain {
+                let links = self.items.iter()
+                    .map(|item| workspace.artifact_link(item.root, &item.path))
+                    .collect();
+                format!("artifact publication failed; inspect these artifacts before retrying: {} ({error})", Value::Array(links))
+            } else {
+                error
+            }
+        })
+    }
 }
 
 fn call_source(
@@ -281,7 +402,7 @@ fn call_source(
     args: &Value,
     historical: Option<&Path>,
     print_profile: bool,
-    pending: Option<&mut Vec<PendingArtifact>>,
+    target: Target<'_>,
 ) -> Result<Value, String> {
     let id = args["doc_id"].as_str().ok_or("doc_id must be a string")?;
     let capture = tool == "capture_frame";
@@ -323,11 +444,9 @@ fn call_source(
     if !matches!(fmt.as_str(), "png" | "pdf" | "svg") {
         return Err("unsupported export format (expected one of: png, pdf, svg); call list_capabilities to see the supported export formats".into());
     }
-    if tool == "export_object" {
+    // Batches already checked every object against the same captured SVG.
+    if tool == "export_object" && !matches!(target, Target::Batch { .. }) {
         let oid = object.ok_or("object_id must be a string")?;
-        if !ID.is_match(oid) {
-            return Err("object id is not valid".into());
-        }
         if !inspect::resource(registry, id, "objects")?["objects"]
             .as_array()
             .unwrap()
@@ -366,8 +485,11 @@ fn call_source(
         Some((region.width, region.height))
     } else if fmt == "png" {
         Some(
-            dimensions(&registry.summary(id)?, width)
-                .map_err(|_| "export exceeds the configured size or dimension limit")?,
+            match &target {
+                Target::Batch { summary, .. } => dimensions(summary, width),
+                _ => dimensions(&registry.summary(id)?, width),
+            }
+            .map_err(|_| "export exceeds the configured size or dimension limit")?,
         )
     } else {
         None
@@ -437,12 +559,18 @@ fn call_source(
             uuid::Uuid::new_v4().simple()
         )
     };
-    let prepared = input_source(
-        &registry.workspace,
-        entry.root,
-        source,
-        entry.source.origin(),
-    )?;
+    let owned;
+    let prepared = if let Target::Batch { input, .. } = &target {
+        *input
+    } else {
+        owned = input_source(
+            &registry.workspace,
+            entry.root,
+            source,
+            entry.source.origin(),
+        )?;
+        &owned
+    };
     let frame = if capture {
         Some(crate::frames::plan(registry, entry, args)?)
     } else {
@@ -456,13 +584,15 @@ fn call_source(
         } else {
             registry.workspace.roots[entry.root].join(out)
         };
-        registry.workspace.resolve_output(
-            directory
-                .join(&filename)
-                .to_str()
-                .ok_or("path rejected: invalid characters")?,
-            None,
-        )?
+        let destination = directory.join(&filename);
+        let path = destination
+            .to_str()
+            .ok_or("path rejected: invalid characters")?;
+        if matches!(target, Target::Direct) {
+            registry.workspace.resolve_output(path, None)?
+        } else {
+            registry.workspace.check_output(path, None)?
+        }
     } else {
         (
             entry.root,
@@ -617,6 +747,12 @@ fn call_source(
         return Err("export exceeds the configured size or dimension limit".into());
     }
     let mut value = json!({"doc_id":id,"artifact_path":relative.to_string_lossy(),"workspace_relative_path":relative.to_string_lossy(),"artifact":registry.workspace.artifact_link(root,&relative),"format":fmt,"width_px":dims.map(|d|d.0),"height_px":dims.map(|d|d.1),"stale":false,"opaque_px":null,"all_blank":null});
+    if let Target::Batch { pending, .. } = target {
+        pending.stage(root, relative, &bytes)?;
+        // BatchResult needs just the artifact links, not inline images, pixel
+        // coverage statistics or PDF metadata for each member.
+        return Ok(json!({"content":[],"structuredContent":value,"isError":false}));
+    }
     if fmt == "png"
         && let Some((w, h, opaque, blank)) = raster(&bytes)
     {
@@ -649,12 +785,8 @@ fn call_source(
         value["is_vector"] = json!(pdf.map(|p| p.0));
         value["fonts_outlined"] = json!(pdf.map(|p| p.1));
     }
-    if let Some(pending) = pending {
-        pending.push(PendingArtifact {
-            root,
-            path: relative.clone(),
-            bytes: bytes.clone(),
-        });
+    if let Target::Comparison(pending) = target {
+        pending.stage(root, relative.clone(), &bytes)?;
     } else {
         registry.workspace.write_new(root, &relative, &bytes)?;
     }
@@ -734,14 +866,14 @@ fn compare_region(registry: &Registry, args: &Value) -> Result<Value, String> {
         })
         .collect::<serde_json::Map<_, _>>();
     let render_args = json!({"doc_id":id,"region":region,"width_px":width,"background":background,"inline":inline});
-    let mut pending = Vec::with_capacity(2);
+    let mut pending = PendingArtifacts::new(u64::MAX);
     let before = call_source(
         registry,
         "render_preview",
         &render_args,
         Some(&historical),
         false,
-        Some(&mut pending),
+        Target::Comparison(&mut pending),
     )?;
     let after = call_source(
         registry,
@@ -749,9 +881,9 @@ fn compare_region(registry: &Registry, args: &Value) -> Result<Value, String> {
         &render_args,
         None,
         false,
-        Some(&mut pending),
+        Target::Comparison(&mut pending),
     )?;
-    publish_pair(&registry.workspace, &pending)?;
+    pending.publish(&registry.workspace)?;
     let value = json!({"doc_id":id,"snapshot_id":snapshot,"region":normalized_region,"width_px":width,"background":background,"before":before["structuredContent"]["artifact"],"after":after["structuredContent"]["artifact"],"note":"Same region, scale and background; no artistic quality score."});
     let mut content = vec![json!({"type":"text","text":value.to_string()})];
     if inline {
@@ -855,37 +987,118 @@ mod tests {
             max_input: 4096,
             max_output: 4096,
         };
-        let pending = [
-            PendingArtifact {
-                root: 0,
-                path: "before.png".into(),
-                bytes: b"before".to_vec(),
-            },
-            PendingArtifact {
-                root: 0,
-                path: "after.png".into(),
-                bytes: b"after".to_vec(),
-            },
-        ];
+        let mut pending = PendingArtifacts::new(u64::MAX);
+        pending.stage(0, "before.png".into(), b"before").unwrap();
+        pending.stage(0, "after.png".into(), b"after").unwrap();
         workspace
-            .write_new(0, &pending[1].path, b"existing")
+            .write_new(0, Path::new("after.png"), b"existing")
             .unwrap();
-        let error = publish_pair(&workspace, &pending).unwrap_err();
+        let error = pending.publish(&workspace).unwrap_err();
         assert!(error.contains("inspect these artifacts before retrying"));
         assert!(error.contains("after.png"));
         assert!(!temporary.path().join("before.png").exists());
         assert_eq!(
-            workspace.read(0, &pending[1].path, 4096).unwrap(),
+            workspace.read(0, Path::new("after.png"), 4096).unwrap(),
             b"existing"
         );
-        workspace.remove_file(0, &pending[1].path).unwrap();
-        publish_pair(&workspace, &pending).unwrap();
-        for artifact in &pending {
-            assert_eq!(
-                workspace.read(0, &artifact.path, 4096).unwrap(),
-                artifact.bytes
-            );
+        workspace.remove_file(0, Path::new("after.png")).unwrap();
+        assert_eq!(pending.publish(&workspace).unwrap(), 11);
+        assert_eq!(
+            workspace.read(0, Path::new("before.png"), 4096).unwrap(),
+            b"before"
+        );
+        assert_eq!(
+            workspace.read(0, Path::new("after.png"), 4096).unwrap(),
+            b"after"
+        );
+    }
+
+    #[test]
+    fn publication_rejects_unreadable_artifact_paths_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            roots: vec![directory.path().canonicalize().unwrap()],
+            max_input: 4096,
+            max_output: 4096,
+        };
+        for count in [32, libc::PATH_MAX as usize / 199 + 1] {
+            let long = PathBuf::from(vec!["x".repeat(198); count].join("/")).join("output.svg");
+            let mut pending = PendingArtifacts::new(4096);
+            pending.stage(0, "first/item.svg".into(), b"first").unwrap();
+            pending.stage(0, long, b"second").unwrap();
+            assert!(pending.publish(&workspace).is_err());
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn publication_rolls_back_when_uri_resolves_under_a_different_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let nested = root.join("other");
+        std::fs::create_dir(&nested).unwrap();
+        let workspace = Workspace {
+            roots: vec![root.clone(), nested.clone()],
+            max_input: 4096,
+            max_output: 4096,
+        };
+        // The URI for the second item selects the inner root, but the
+        // resource reader resolves this path under the first configured root.
+        let mut pending = PendingArtifacts::new(4096);
+        pending.stage(0, "first.svg".into(), b"first").unwrap();
+        pending.stage(1, "second.svg".into(), b"second").unwrap();
+        assert!(pending.publish(&workspace).is_err());
+        assert!(!root.join("first.svg").exists());
+        assert!(!nested.join("second.svg").exists());
+    }
+
+    #[test]
+    fn publication_rollback_preserves_a_same_bytes_replacement() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            roots: vec![temporary.path().canonicalize().unwrap()],
+            max_input: 4096,
+            max_output: 4096,
+        };
+        let path = Path::new("owned.svg");
+        let mut pending = PendingArtifacts::new(4096);
+        pending.stage(0, path.into(), b"same").unwrap();
+        let original = workspace.write_new_tracked(0, path, b"same").unwrap();
+        let metadata = original.metadata().unwrap();
+        workspace.atomic_write(0, path, b"same").unwrap();
+        assert!(!pending.rollback(&workspace, &[(original, metadata)]));
+        assert_eq!(workspace.read(0, path, 4096).unwrap(), b"same");
+    }
+
+    #[test]
+    fn pending_outputs_spill_large_files_and_count_exact_bytes_before_publication() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            roots: vec![temporary.path().canonicalize().unwrap()],
+            max_input: 4096,
+            max_output: 512 * 1024,
+        };
+        let bytes = vec![17; 300 * 1024];
+        let budget = bytes.len() as u64 + 4;
+        let mut pending = PendingArtifacts::new(budget);
+        pending.stage(0, "large.svg".into(), &bytes).unwrap();
+        assert!(pending.items[0].data.is_rolled());
+        let error = pending.stage(0, "small.svg".into(), b"12345").unwrap_err();
+        assert!(error.contains("exceeded the byte budget"));
+        assert!(!temporary.path().join("large.svg").exists());
+        assert!(!temporary.path().join("small.svg").exists());
+        pending.stage(0, "small.svg".into(), b"1234").unwrap();
+        assert_eq!(pending.publish(&workspace).unwrap(), budget);
+        assert_eq!(
+            workspace
+                .read(0, Path::new("large.svg"), workspace.max_output)
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(
+            workspace.read(0, Path::new("small.svg"), 4).unwrap(),
+            b"1234"
+        );
     }
 
     #[test]
@@ -899,19 +1112,12 @@ mod tests {
         workspace
             .write_new(0, Path::new("blocked"), b"owned existing file")
             .unwrap();
-        let pending = [
-            PendingArtifact {
-                root: 0,
-                path: "before.png".into(),
-                bytes: b"before".to_vec(),
-            },
-            PendingArtifact {
-                root: 0,
-                path: "blocked/after.png".into(),
-                bytes: b"after".to_vec(),
-            },
-        ];
-        assert!(publish_pair(&workspace, &pending).is_err());
+        let mut pending = PendingArtifacts::new(u64::MAX);
+        pending.stage(0, "before.png".into(), b"before").unwrap();
+        pending
+            .stage(0, "blocked/after.png".into(), b"after")
+            .unwrap();
+        assert!(pending.publish(&workspace).is_err());
         assert!(!temporary.path().join("before.png").exists());
         assert_eq!(
             workspace.read(0, Path::new("blocked"), 4096).unwrap(),

@@ -213,6 +213,19 @@ are never touched:
 Practical loop: snapshot (or rely on the automatic pre-mutation snapshot) → edit → `render_preview`
 to inspect → if wrong, `restore_snapshot` back and try again.
 
+Each `inspect_document`, `validate_document` and `quality_report` response describes
+one read of the working SVG. `save_document_as` verifies that the saved bytes match
+the validated working copy. Both validation fields use that report. Choose a path
+outside the workspace's reserved `.inkscape-mcp` directory. Retry a busy save after
+the other writer finishes. If the error calls for recovery, inspect the destination
+and the working copy before retrying.
+
+`export_batch` dry runs leave the output directory untouched. A plan within budget
+can still fail if the encoded files exceed the estimate. Render and budget failures
+publish no files for that batch. Publication writes individual files, so check any
+reported artifact links after a cleanup failure. In `export_set` each document
+has its own batch.
+
 Headless `delete_object` refuses to remove IDs referenced by remaining objects, including
 IDs inside a selected group. Remove references first or explicitly select the dependent
 objects in the same deletion. Stylesheets require preparation before deletion. The same

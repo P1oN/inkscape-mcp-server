@@ -1,5 +1,36 @@
 # Agent handoff — current status
 
+## Single-document reports, saves and batch exports — 2027-01-01
+
+The [delivery decision](adr/reports-and-delivery.md) describes a single parsed
+SVG per report, locked saves and bounded staging for exports. On `82e077c`,
+replacing the working file after parsing could mix two versions in one report.
+An overflowing viewBox width caused a worker error. A failed save could remove
+a replacement file. A batch with an eight-byte budget left one PNG after each
+refusal. The regression tests exercise each case. A malformed viewBox now
+produces a finding while the quality report still records its presence.
+
+Local debug STDIO medians in milliseconds over seven requests after a warm-up,
+using identical 100 × 100 SVGs with one group of rectangles, each with a distinct
+fill and ID. The first number in each pair is `82e077c`. Normalized structured
+reports and plans matched. Save used a fresh path each time, with both validation
+reports compared and source and output bytes checked.
+
+| Request | 100 rectangles | 3,000 rectangles |
+| --- | ---: | ---: |
+| Validate | 1.61 → 1.07 | 30.15 → 19.42 |
+| Quality report | 7.63 → 6.31 | 180.86 → 159.91 |
+| Inspect | 13.14 → 11.35 | 390.90 → 337.70 |
+| Plan one 32 px PNG for the last ID | 3.81 → 0.49 | 99.99 → 5.44 |
+| Save as | 23.02 → 26.99 | 85.84 → 44.83 |
+
+Planning avoids building detailed object JSON for every element. Its timing
+excludes Inkscape rendering. Extra filesystem checks have a visible cost for
+small saves. Local Inkscape 1.4.3 CLI probes checked repeated refusal, successful
+batch sizes and preservation of a relative SVG link across two exports with
+both engine settings. These measurements do not establish native GUI behavior
+or release qualification.
+
 ## Headless document integrity — 2027-01-01
 
 The [headless edit decision](adr/headless-document-integrity.md) covers typed

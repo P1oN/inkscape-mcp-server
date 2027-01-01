@@ -5,6 +5,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
@@ -180,6 +181,90 @@ pub fn png_pixel(bytes: &[u8], x: u32, y: u32, expected: [u8; 4]) -> Result<(u32
     )?;
     Ok((info.width, info.height))
 }
+fn delivery_checks(wire: &mut Wire, workspace: &Path, doc: &str) -> Result<()> {
+    let registry = workspace.join(".inkscape-mcp/registry.json");
+    let previous = fs::read(&registry)?;
+    let refused = wire.call(
+        "save_document_as",
+        json!({"doc_id":doc,"dest_path":".inkscape-mcp/registry.json",
+               "overwrite":true,"approval_token":"synthetic-acceptance"}),
+    )?;
+    ensure(
+        refused["result"]["isError"] == true && fs::read(registry)? == previous,
+        "save replaced managed state",
+    )?;
+
+    // Two RGBA pixels fit the projection. Even one encoded PNG exceeds it.
+    let mut batch = json!({"doc_id":doc,"out_dir":"deliveries","byte_budget":8,
+                           "specs":[{"format":"png","width_px":1},{"format":"png","width_px":1}]});
+    let destination = workspace.join("deliveries");
+    let plan = data(wire.call("export_batch", batch.clone())?)?;
+    ensure(
+        plan["within_budget"] == true
+            && plan["projected_total_bytes"] == 8
+            && !destination.exists(),
+        "batch planning wrote to the workspace or miscounted pixels",
+    )?;
+    batch["dry_run"] = json!(false);
+    for _ in 0..2 {
+        let refused = wire.call("export_batch", batch.clone())?;
+        ensure(
+            refused["result"]["isError"] == true
+                && refused["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("byte budget"))
+                && (!destination.exists() || fs::read_dir(&destination)?.next().is_none()),
+            "over-budget export left an artifact or failed for another reason",
+        )?;
+    }
+    batch["byte_budget"] = json!(1_048_576);
+    batch["specs"][1]["width_px"] = json!(32);
+    let result = data(wire.call("export_batch", batch)?)?;
+    let mut files = fs::read_dir(destination)?
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let items = result["items"].as_array().ok_or("missing batch items")?;
+    ensure(files.len() == 2 && items.len() == 2, "incomplete batch")?;
+    let mut total = 0;
+    for item in items {
+        let path = workspace.join(
+            item["workspace_relative_path"]
+                .as_str()
+                .ok_or("missing batch path")?,
+        );
+        ensure(files.remove(&path), "unknown or repeated batch path")?;
+        let bytes = read(&path, 1_048_576)?;
+        let reply = wire.request(
+            "resources/read",
+            Some(json!({"uri":item["artifact"]["uri"]})),
+        )?;
+        ensure(
+            STANDARD.decode(
+                reply["result"]["contents"][0]["blob"]
+                    .as_str()
+                    .ok_or("batch resource missing")?,
+            )? == bytes,
+            "batch artifact differs from its resource",
+        )?;
+        total += bytes.len();
+    }
+    ensure(
+        total > 8 && result["actual_total_bytes"] == total,
+        "successful batch size differs from published files",
+    )?;
+
+    fs::write(
+        workspace.join("invalid-box.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e999 100"/>"#,
+    )?;
+    let opened = data(wire.call("open_document", json!({"path":"invalid-box.svg"}))?)?;
+    let report = data(wire.call("validate_document", json!({"doc_id":opened["doc_id"]}))?)?;
+    ensure(
+        report["ok"] == false && report["findings"][0]["code"] == "viewbox_invalid",
+        "invalid viewBox did not produce a validation finding",
+    )
+}
+
 pub fn run(args: &Args) -> Result<()> {
     args.check(&["--package", "--archive", "--output", "--engine-mode"])?;
     ensure(
@@ -324,6 +409,12 @@ pub fn run(args: &Args) -> Result<()> {
             "save_document_as",
             json!({"doc_id":doc,"dest_path":"saved.svg"}),
         )?)?;
+        let validation = data(wire.call("validate_document", json!({"doc_id":doc}))?)?;
+        ensure(
+            saved["pre_validation"] == validation && saved["post_validation"] == validation,
+            "save validation differs from the unchanged working copy",
+        )?;
+        delivery_checks(&mut wire, &workspace, &doc)?;
         let resource = wire.request(
             "resources/read",
             Some(json!({"uri":saved["artifact"]["uri"]})),
