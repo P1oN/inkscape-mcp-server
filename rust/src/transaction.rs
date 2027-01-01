@@ -2,7 +2,9 @@
 
 use crate::{
     document::{DocumentLock, Entry, Registry},
-    preview, xml,
+    preview,
+    workspace::{Publication, PublishError},
+    xml,
 };
 use libxml::tree::Document;
 use serde_json::{Value, json};
@@ -45,17 +47,37 @@ fn record_path(entry: &Entry, operation: &str) -> std::path::PathBuf {
 pub(crate) const RECORD_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn persist(registry: &Registry, entry: &Entry, record: &Value) -> Result<(), String> {
+    persist_checked(registry, entry, record, || Ok(()))
+        .map(drop)
+        .map_err(PublishError::message)
+}
+
+/// Preserve the publication boundary for callers that must reconcile a
+/// visible Operation Record after a failed directory sync.
+pub(crate) fn persist_checked(
+    registry: &Registry,
+    entry: &Entry,
+    record: &Value,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<std::fs::File, PublishError> {
+    use PublishError::BeforeRename;
     let operation = record["operation_id"]
         .as_str()
-        .ok_or("invalid operation record")?;
-    let bytes =
-        serde_json::to_vec_pretty(record).map_err(|_| "operation record serialization failed")?;
+        .ok_or_else(|| BeforeRename("invalid operation record".into()))?;
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|_| BeforeRename("operation record serialization failed".into()))?;
     if bytes.len() > RECORD_BYTES {
-        return Err("operation record exceeds recovery limit".into());
+        return Err(BeforeRename(
+            "operation record exceeds recovery limit".into(),
+        ));
     }
-    registry
-        .workspace
-        .atomic_write(entry.root, &record_path(entry, operation), &bytes)
+    registry.workspace.publish_checked(
+        entry.root,
+        &record_path(entry, operation),
+        &bytes,
+        Publication::Replace,
+        verify,
+    )
 }
 
 pub fn record(id: &str, tool: &str, risk: &str, params: Value, approved: bool) -> Value {
@@ -217,7 +239,6 @@ fn publish_snapshot(
     plan: SnapshotPlan,
     bytes: &[u8],
 ) -> Result<Value, String> {
-    use crate::workspace::PublishError;
     let entry = lock.entry;
     let ws = &registry.workspace;
     lock.verify(ws)?;
