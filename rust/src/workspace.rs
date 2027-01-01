@@ -16,6 +16,8 @@ use std::{
 };
 
 const ESCAPE: &str = "path rejected: outside workspace; call get_workspace_info and choose a relative path under a configured server root (relative paths default to the first root)";
+const ARTIFACT_REJECTED: &str = "artifact unavailable or rejected by workspace/size policy";
+const MAX_ARTIFACT_TOKEN: usize = 8192;
 
 /// Inkscape may supply temporary SVGs through the known macOS system alias.
 /// Leave every other link for the descriptor walk to reject.
@@ -38,10 +40,16 @@ pub struct Workspace {
     pub max_output: usize,
 }
 
-/// Only a directory sync failure can leave our replacement at its final name.
+/// Only a directory sync failure can leave our publication at its final name.
 pub(crate) enum PublishError {
     BeforeRename(String),
     DirectorySync(File),
+}
+
+pub(crate) enum Publication {
+    Create,
+    Replace,
+    Executable,
 }
 
 impl PublishError {
@@ -114,10 +122,26 @@ impl Workspace {
         }
         Ok((count, format!("{:x}", digest.finalize())))
     }
+    fn artifact_token(relative: &Path) -> String {
+        URL_SAFE_NO_PAD.encode(relative.to_string_lossy().as_bytes())
+    }
+
     pub fn artifact_link(&self, index: usize, relative: &Path) -> Value {
         let root = Self::root_id(&self.roots[index]);
         let path = relative.to_string_lossy();
-        json!({"root_id":root,"uri":format!("inkscape://artifact/{root}/{}",URL_SAFE_NO_PAD.encode(path.as_bytes())),"workspace_relative_path":path,"location":"server"})
+        json!({"root_id":root,"uri":format!("inkscape://artifact/{root}/{}",Self::artifact_token(relative)),"workspace_relative_path":path,"location":"server"})
+    }
+
+    // The descriptor walk can create deeper paths than the resource reader
+    // can canonicalize. Reject those before preparing any output directories.
+    pub(crate) fn check_artifact_path(&self, index: usize, relative: &Path) -> Result<(), String> {
+        if self.roots[index].join(relative).as_os_str().len() >= libc::PATH_MAX as usize
+            || relative.to_str().is_none()
+            || Self::artifact_token(relative).len() > MAX_ARTIFACT_TOKEN
+        {
+            return Err(ARTIFACT_REJECTED.into());
+        }
+        Ok(())
     }
 
     /// Canonicalize the longest existing parent before any mkdir, then create
@@ -127,6 +151,24 @@ impl Workspace {
         &self,
         raw: &str,
         root_id: Option<&str>,
+    ) -> Result<(usize, PathBuf), String> {
+        self.output_path(raw, root_id, true)
+    }
+
+    /// Validate the existing prefix without preparing missing directories.
+    pub(crate) fn check_output(
+        &self,
+        raw: &str,
+        root_id: Option<&str>,
+    ) -> Result<(usize, PathBuf), String> {
+        self.output_path(raw, root_id, false)
+    }
+
+    fn output_path(
+        &self,
+        raw: &str,
+        root_id: Option<&str>,
+        create: bool,
     ) -> Result<(usize, PathBuf), String> {
         if self.roots.is_empty() {
             return Err("path rejected: no workspace root configured".into());
@@ -182,15 +224,23 @@ impl Workspace {
             .iter()
             .position(|r| real.starts_with(r))
             .ok_or(ESCAPE)?;
-        let resolved = real
-            .join(parent.strip_prefix(existing).map_err(|_| ESCAPE)?)
-            .join(name);
+        let tail = parent.strip_prefix(existing).map_err(|_| ESCAPE)?;
+        let resolved = real.join(tail).join(name);
         let relative = resolved
             .strip_prefix(&self.roots[root])
             .map_err(|_| ESCAPE)?
             .to_path_buf();
+        if !create && let Some(first) = tail.components().next() {
+            // exists() also returns false for a broken link. Check the first
+            // missing component without following it, just like mkdir/openat.
+            let prefix = real.strip_prefix(&self.roots[root]).map_err(|_| ESCAPE)?;
+            if self.file_kind(root, &prefix.join(first))?.is_some() {
+                return Err("path rejected: could not resolve path".into());
+            }
+            return Ok((root, relative));
+        }
         // Descending creates only the contained, validated missing tail.
-        self.parent(root, &relative, true)?;
+        self.parent(root, &relative, create)?;
         if self.file_kind(root, &relative)? == Some(libc::S_IFLNK) {
             let target = resolved
                 .canonicalize()
@@ -351,7 +401,7 @@ impl Workspace {
         }
         // SAFETY: successful openat transfers one owned descriptor.
         let handle = unsafe { File::from_raw_fd(fd) };
-        bounded_read(handle, cap).map(Some)
+        bounded_read(&handle, cap).map(Some)
     }
 
     pub fn remove_file(&self, index: usize, relative: &Path) -> Result<(), String> {
@@ -451,14 +501,14 @@ impl Workspace {
         Ok(Some((info.st_size as u64, mtime)))
     }
 
-    pub fn read_artifact(&self, root_key: &str, token: &str) -> Result<Vec<u8>, String> {
-        let rejected = "artifact unavailable or rejected by workspace/size policy";
+    fn open_artifact(&self, root_key: &str, token: &str) -> Result<File, String> {
+        let rejected = ARTIFACT_REJECTED;
         let index = self
             .roots
             .iter()
             .position(|root| Self::root_id(root) == root_key)
             .ok_or(rejected)?;
-        if token.len() > 8192 {
+        if token.len() > MAX_ARTIFACT_TOKEN {
             return Err(rejected.into());
         }
         let bytes = URL_SAFE_NO_PAD
@@ -478,8 +528,33 @@ impl Workspace {
         if index != resolved_index {
             return Err(rejected.into());
         }
-        self.read(index, &resolved, self.max_output)
+        self.regular_file(index, &resolved)
             .map_err(|_| rejected.into())
+    }
+
+    pub fn read_artifact(&self, root_key: &str, token: &str) -> Result<Vec<u8>, String> {
+        let handle = self.open_artifact(root_key, token)?;
+        bounded_read(&handle, self.max_output).map_err(|_| ARTIFACT_REJECTED.into())
+    }
+
+    /// Confirm that the resource URI opens the published inode without
+    /// reading its contents a second time.
+    pub(crate) fn verify_artifact(
+        &self,
+        index: usize,
+        relative: &Path,
+        expected: &Metadata,
+    ) -> Result<(), String> {
+        let root = Self::root_id(&self.roots[index]);
+        let handle = self.open_artifact(&root, &Self::artifact_token(relative))?;
+        let file = handle.metadata().map_err(|_| ARTIFACT_REJECTED)?;
+        if file.dev() != expected.dev()
+            || file.ino() != expected.ino()
+            || file.len() > self.max_output as u64
+        {
+            return Err(ARTIFACT_REJECTED.into());
+        }
+        self.check_written(index, relative, expected, false)
     }
 
     pub fn from_env() -> Self {
@@ -570,7 +645,17 @@ impl Workspace {
     }
 
     pub fn read(&self, index: usize, relative: &Path, cap: usize) -> Result<Vec<u8>, String> {
-        bounded_read(self.regular_file(index, relative)?, cap)
+        bounded_read(&self.regular_file(index, relative)?, cap)
+    }
+    pub(crate) fn read_tracked(
+        &self,
+        index: usize,
+        relative: &Path,
+        cap: usize,
+    ) -> Result<(File, Vec<u8>), String> {
+        let file = self.regular_file(index, relative)?;
+        let bytes = bounded_read(&file, cap)?;
+        Ok((file, bytes))
     }
     pub fn regular_file(&self, index: usize, relative: &Path) -> Result<File, String> {
         let (parent, name) = self.parent(index, relative, false)?;
@@ -664,49 +749,18 @@ impl Workspace {
 
     /// Publish a complete new file atomically, never replacing a concurrently created name.
     pub fn atomic_create(&self, index: usize, relative: &Path, bytes: &[u8]) -> Result<(), String> {
-        let (parent, name) = self.parent(index, relative, true)?;
-        let temporary = CString::new(format!(".tmp-{}", uuid::Uuid::new_v4().simple())).unwrap();
-        let mut handle = open_at(
-            &parent,
-            &temporary,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
-            0o600,
-        )?;
-        let result = handle.write_all(bytes).and_then(|_| handle.sync_all());
-        if result.is_err() {
-            // SAFETY: generated temporary name under the pinned directory.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0);
-            }
-            return Err("write failed".into());
-        }
-        // SAFETY: same pinned directory; linkat creates the destination exclusively,
-        // unlike renameat, and never follows a pre-existing destination symlink.
-        let status = unsafe {
-            libc::linkat(
-                parent.as_raw_fd(),
-                temporary.as_ptr(),
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                0,
-            )
-        };
-        let error = std::io::Error::last_os_error();
-        // SAFETY: remove only the server-minted staging name after publication/refusal.
-        unsafe {
-            libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0);
-        }
-        if status != 0 {
-            return Err(if error.raw_os_error() == Some(libc::EEXIST) {
-                "destination already exists"
-            } else {
-                "atomic creation failed"
-            }
-            .into());
-        }
-        parent
-            .sync_all()
-            .map_err(|_| "directory sync failed".into())
+        self.atomic_create_tracked(index, relative, bytes)
+            .map(drop)
+            .map_err(PublishError::message)
+    }
+
+    pub(crate) fn atomic_create_tracked(
+        &self,
+        index: usize,
+        relative: &Path,
+        bytes: &[u8],
+    ) -> Result<File, PublishError> {
+        self.publish_checked(index, relative, bytes, Publication::Create, || Ok(()))
     }
 
     pub fn atomic_write(&self, index: usize, relative: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -720,7 +774,8 @@ impl Workspace {
         bytes: &[u8],
         verify: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), PublishError> {
-        self.atomic_write_mode(index, relative, bytes, 0o600, verify)
+        self.publish_checked(index, relative, bytes, Publication::Replace, verify)
+            .map(drop)
     }
     /// Fixed internal wrapper publication: set mode on the minted inode before rename.
     pub fn atomic_write_executable(
@@ -729,17 +784,20 @@ impl Workspace {
         relative: &Path,
         bytes: &[u8],
     ) -> Result<(), String> {
-        self.atomic_write_mode(index, relative, bytes, 0o700, || Ok(()))
+        self.publish_checked(index, relative, bytes, Publication::Executable, || Ok(()))
+            .map(drop)
             .map_err(PublishError::message)
     }
-    fn atomic_write_mode(
+    /// Keep the staging descriptor across publication. Callers can then
+    /// distinguish a later replacement from their own file during rollback.
+    pub(crate) fn publish_checked(
         &self,
         index: usize,
         relative: &Path,
         bytes: &[u8],
-        mode: libc::mode_t,
+        publication: Publication,
         verify: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), PublishError> {
+    ) -> Result<File, PublishError> {
         use PublishError::BeforeRename;
         let (parent, name) = self.parent(index, relative, true).map_err(BeforeRename)?;
         let temporary = CString::new(format!(".tmp-{}", uuid::Uuid::new_v4().simple())).unwrap();
@@ -752,7 +810,9 @@ impl Workspace {
         .map_err(BeforeRename)?;
         let result = (|| {
             // SAFETY: this is our exclusive new staging inode, never a reopened destination.
-            if mode == 0o700 && unsafe { libc::fchmod(handle.as_raw_fd(), mode) } != 0 {
+            if matches!(publication, Publication::Executable)
+                && unsafe { libc::fchmod(handle.as_raw_fd(), 0o700) } != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             handle.write_all(bytes).and_then(|_| handle.sync_all())
@@ -763,28 +823,47 @@ impl Workspace {
             }
         };
         if let Err(error) = result
+            .and_then(|()| handle.metadata())
             .map_err(|_| "write failed".to_string())
-            .and_then(|()| verify())
+            .and_then(|staged| {
+                verify()?;
+                Self::regular_at(&parent, &temporary, false, Some(&staged))?
+                    .ok_or("staged file changed")?;
+                Ok(())
+            })
         {
             discard();
             return Err(BeforeRename(error));
         }
-        // SAFETY: both names are relative to the same pinned directory descriptor.
-        let status = unsafe {
-            libc::renameat(
-                parent.as_raw_fd(),
-                temporary.as_ptr(),
-                parent.as_raw_fd(),
-                name.as_ptr(),
-            )
-        };
-        if status != 0 {
-            discard();
-            return Err(BeforeRename("atomic replacement failed".into()));
+        let fd = parent.as_raw_fd();
+        if matches!(publication, Publication::Create) {
+            // SAFETY: linkat creates the destination exclusively in the same
+            // pinned directory and never follows an existing destination.
+            let status = unsafe { libc::linkat(fd, temporary.as_ptr(), fd, name.as_ptr(), 0) };
+            let error = std::io::Error::last_os_error();
+            // SAFETY: remove only the generated staging name.
+            unsafe { libc::unlinkat(fd, temporary.as_ptr(), 0) };
+            if status != 0 {
+                return Err(BeforeRename(
+                    if error.raw_os_error() == Some(libc::EEXIST) {
+                        "destination already exists"
+                    } else {
+                        "atomic creation failed"
+                    }
+                    .into(),
+                ));
+            }
+        } else {
+            // SAFETY: both names are relative to the same pinned directory descriptor.
+            if unsafe { libc::renameat(fd, temporary.as_ptr(), fd, name.as_ptr()) } != 0 {
+                discard();
+                return Err(BeforeRename("atomic replacement failed".into()));
+            }
         }
-        parent
-            .sync_all()
-            .map_err(|_| PublishError::DirectorySync(handle))
+        if parent.sync_all().is_err() {
+            return Err(PublishError::DirectorySync(handle));
+        }
+        Ok(handle)
     }
 
     fn parent(
@@ -856,7 +935,7 @@ impl Workspace {
     }
 }
 
-fn bounded_read(handle: File, cap: usize) -> Result<Vec<u8>, String> {
+fn bounded_read(handle: &File, cap: usize) -> Result<Vec<u8>, String> {
     let metadata = handle.metadata().map_err(|_| "file unavailable")?;
     if !metadata.is_file() {
         return Err("path rejected: not a regular file".into());
@@ -958,6 +1037,40 @@ mod tests {
             Some(libc::S_IFIFO)
         );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publication_refuses_replaced_staging_file_without_removing_it() {
+        for mode in [Publication::Create, Publication::Replace] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let workspace = Workspace {
+                roots: vec![root.clone()],
+                max_input: 4096,
+                max_output: 4096,
+            };
+            let result =
+                workspace.publish_checked(0, Path::new("output"), b"requested", mode, || {
+                    let staged = std::fs::read_dir(&root)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .path();
+                    std::fs::remove_file(&staged).unwrap();
+                    std::fs::write(&staged, b"other writer").unwrap();
+                    Ok(())
+                });
+            assert!(matches!(result, Err(PublishError::BeforeRename(_))));
+            assert!(!root.join("output").exists());
+            let retained = std::fs::read_dir(root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(std::fs::read(retained).unwrap(), b"other writer");
+        }
     }
 
     #[test]

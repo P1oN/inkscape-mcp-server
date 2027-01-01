@@ -1,5 +1,9 @@
 //! Typed bounded export batches, with complete validation and projection before rendering.
-use crate::{arguments, document::Registry, inspect, render};
+use crate::{
+    arguments,
+    document::{ParsedSvg, Registry},
+    engine_input, inspect, render,
+};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::PathBuf};
 
@@ -48,11 +52,10 @@ pub fn call(registry: &Registry, args: &Value) -> Result<Value, String> {
         } else {
             registry.workspace.roots[entry.root].join(path)
         };
-        // Match the reference's safe directory validation (including empty-directory creation
-        // on dry runs with an explicit out_dir), without creating an export artifact.
-        registry
+        // Even an explicit output directory is only created at publication.
+        let (root, probe) = registry
             .workspace
-            .resolve_output(
+            .check_output(
                 directory
                     .join(".export-batch-probe")
                     .to_str()
@@ -66,22 +69,26 @@ pub fn call(registry: &Registry, args: &Value) -> Result<Value, String> {
                     error
                 }
             })?;
+        registry.workspace.check_artifact_path(root, &probe)?;
     }
-    let summary = registry.summary(id)?;
-    let working_size = registry
-        .workspace
-        .read(entry.root, &entry.working(), registry.workspace.max_input)?
-        .len() as u64;
+    let lock = if dry_run {
+        None
+    } else {
+        let lock = entry.lock(&registry.workspace)?;
+        crate::recovery::recover_document(registry, &lock)?;
+        Some(lock)
+    };
+    let working = registry.working_bytes(id)?;
+    let svg = ParsedSvg::parse(&working, registry.workspace.max_input)?;
+    let summary = svg.summary(id);
     let ids = if typed.iter().any(|s| s.2.is_some()) {
-        inspect::resource(registry, id, "objects")?["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        inspect::object_nodes(&svg.nodes)
+            .filter_map(|node| node.get_property_no_ns("id"))
             .collect::<HashSet<_>>()
     } else {
         HashSet::new()
     };
+    drop(svg);
     let mut items = Vec::new();
     let mut projected_total = 0u64;
     for (index, (format, width, object)) in typed.iter().enumerate() {
@@ -115,7 +122,7 @@ pub fn call(registry: &Registry, args: &Value) -> Result<Value, String> {
                 .and_then(|n| n.checked_mul(4))
                 .ok_or("export projection exceeds the supported range")?
         } else {
-            working_size.max(4096)
+            working.len().max(4096) as u64
         };
         projected_total = projected_total
             .checked_add(projected)
@@ -128,43 +135,88 @@ pub fn call(registry: &Registry, args: &Value) -> Result<Value, String> {
             "export batch projected output exceeds the byte budget ({projected_total} > {budget} bytes)"
         ));
     }
-    let mut actual_total = 0u64;
-    if !dry_run {
+    let actual_total = if let Some(lock) = lock {
+        // Render the same SVG and staged dependencies for every member.
+        let input = engine_input::prepare(
+            &registry.workspace,
+            entry.root,
+            entry.source.origin(),
+            &working,
+        )?;
+        let mut pending = render::PendingArtifacts::new(budget);
         for item in &mut items {
             let export_args = json!({"doc_id":id,"format":item["format"],"width_px":item["width_px"],"object_id":item["object_id"],"out_dir":out,"name_prefix":prefix,"inline":false});
-            let result = render::call(
-                registry,
-                if item["object_id"].is_null() {
-                    "export_document"
-                } else {
-                    "export_object"
-                },
-                &export_args,
-            )?;
+            let result = pending.export(registry, &export_args, &input, &summary)?;
             let output = &result["structuredContent"];
-            let uri = output["artifact"]["uri"]
-                .as_str()
-                .ok_or("export artifact unavailable")?;
-            let (root, token) = uri
-                .strip_prefix("inkscape://artifact/")
-                .and_then(|s| s.split_once('/'))
-                .ok_or("export artifact unavailable")?;
-            let bytes = registry.workspace.read_artifact(root, token)?;
-            actual_total = actual_total
-                .checked_add(bytes.len() as u64)
-                .ok_or("export output exceeds the supported range")?;
-            if actual_total > budget {
-                return Err(format!(
-                    "export batch output exceeded the byte budget mid-run ({actual_total} > {budget} bytes)"
-                ));
-            }
             for key in ["artifact_path", "artifact", "workspace_relative_path"] {
                 item[key] = output[key].clone();
             }
             item["status"] = json!("exported");
         }
-    }
+        lock.verify(&registry.workspace)?;
+        if registry.working_bytes(id)? != working {
+            return Err("working document changed during export".into());
+        }
+        Some(pending.publish(&registry.workspace)?)
+    } else {
+        None
+    };
     Ok(
-        json!({"doc_id":id,"dry_run":dry_run,"item_count":items.len(),"byte_budget":budget,"projected_total_bytes":projected_total,"actual_total_bytes":if dry_run {None}else{Some(actual_total)},"within_budget":within,"items":items}),
+        json!({"doc_id":id,"dry_run":dry_run,"item_count":items.len(),"byte_budget":budget,"projected_total_bytes":projected_total,"actual_total_bytes":actual_total,"within_budget":within,"items":items}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn planning_checks_object_ids_and_output_paths_without_creating_directories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let mut registry = Registry {
+            workspace: Workspace {
+                roots: vec![root.clone()],
+                max_input: 4096,
+                max_output: 65536,
+            },
+            entries: indexmap::IndexMap::new(),
+        };
+        std::fs::write(
+            root.join("in.svg"),
+            b"<svg viewBox='0 0 1 2'><defs id='d'/><rect id='r'/></svg>",
+        )
+        .unwrap();
+        let document = registry.open(&json!({"path":"in.svg"})).unwrap();
+        let mut args = json!({"doc_id":document["doc_id"], "out_dir":"missing/sub", "specs":[
+            {"format":"png","width_px":1,"object_id":"r"}]});
+        let result = call(&registry, &args).unwrap();
+        assert!(result["actual_total_bytes"].is_null());
+        assert_eq!(result["projected_total_bytes"], 8);
+        assert_eq!(result["items"][0]["status"], "planned");
+        args["specs"][0]["object_id"] = json!("d");
+        assert!(
+            call(&registry, &args)
+                .unwrap_err()
+                .contains("object id not found")
+        );
+        args["specs"][0]["object_id"] = json!("r");
+        args["dry_run"] = json!(false);
+        args["byte_budget"] = json!(7);
+        assert!(
+            call(&registry, &args)
+                .unwrap_err()
+                .contains("projected output")
+        );
+        assert!(!root.join("missing").exists());
+        args["dry_run"] = json!(true);
+        for directory in ["../outside", "broken/sub", "in.svg/sub"] {
+            args["out_dir"] = json!(directory);
+            if directory == "broken/sub" {
+                std::os::unix::fs::symlink(root.join("missing"), root.join("broken")).unwrap();
+            }
+            assert!(call(&registry, &args).is_err(), "{directory}");
+        }
+    }
 }
