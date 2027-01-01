@@ -1,10 +1,9 @@
 //! Read-only correctness validation over the registered working copy.
 use crate::{
     css,
-    document::{Registry, elements},
+    document::{ParsedSvg, Registry},
     fonts, inspect,
     style::python_repr,
-    xml,
 };
 use libxml::tree::Document;
 use serde_json::{Value, json};
@@ -129,24 +128,27 @@ fn python_float(value: f64) -> String {
 }
 
 pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
-    let entry = registry.entries.get(id).ok_or("document id not found")?;
-    let bytes =
-        registry
-            .workspace
-            .read(entry.root, &entry.working(), registry.workspace.max_input)?;
-    let document = xml::parse(&bytes, registry.workspace.max_input)?;
-    let root = document
-        .get_root_element()
-        .ok_or("document could not be parsed safely")?;
-    let nodes = elements(root.clone());
-    let mut findings = Vec::new();
+    bytes(registry, id, &registry.working_bytes(id)?)
+}
 
-    let font_info = inspect::resource(registry, id, "fonts")?;
-    let referenced = font_info["fonts"].as_array().unwrap();
-    if !referenced.is_empty() {
-        if let Some(installed) = fonts::installed(registry.workspace.max_output) {
-            for f in referenced {
-                let family = f["family"].as_str().unwrap().trim();
+pub(crate) fn bytes(registry: &Registry, id: &str, bytes: &[u8]) -> Result<Value, String> {
+    let svg = ParsedSvg::parse(bytes, registry.workspace.max_input)?;
+    let families = inspect::font_families(&svg.nodes);
+    Ok(report(&svg, id, &families, registry.workspace.max_output))
+}
+
+pub(crate) fn report(
+    svg: &ParsedSvg,
+    id: &str,
+    families: &inspect::FontFamilies,
+    limit: usize,
+) -> Value {
+    let nodes = &svg.nodes;
+    let mut findings = Vec::new();
+    if !families.is_empty() {
+        if let Some(installed) = fonts::installed(limit) {
+            for family in families.keys() {
+                let family = family.trim();
                 if !family.is_empty()
                     && !fonts::generic(family)
                     && !installed.contains(&family.to_lowercase())
@@ -171,9 +173,9 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
             ));
         }
     }
-    let rules = css::rules(&nodes);
+    let rules = css::rules(nodes);
     let mut seen_text = HashSet::new();
-    for n in &nodes {
+    for n in nodes {
         if !matches!(
             n.get_name().as_str(),
             "text" | "tspan" | "textPath" | "tref" | "flowRoot" | "flowPara" | "flowSpan"
@@ -200,21 +202,18 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
         if text.trim().is_empty() {
             continue;
         }
-        if let Some(missing) = fonts::uncovered(family, &text, registry.workspace.max_output)
+        if let Some(missing) = fonts::uncovered(family, &text, limit)
             && !missing.is_empty()
         {
             seen_text.insert(n.node_ptr());
-            let suffix = fonts::suggest(&missing, registry.workspace.max_output)
+            let suffix = fonts::suggest(&missing, limit)
                 .map(|s| format!("; try {}", python_repr(&s)))
                 .unwrap_or_default();
             findings.push(finding("missing_glyphs","warning",format!("font {} cannot render {} in this text; the saved SVG names a family that would show tofu on a renderer without font substitution{}",python_repr(family),python_repr(&missing),suffix),n.get_property_no_ns("id").filter(|s| !s.is_empty()).or(Some(family.into()))));
         }
     }
-    let assets = inspect::resource(registry, id, "assets")?;
-    for a in assets["assets"]
-        .as_array()
-        .unwrap()
-        .iter()
+    for a in inspect::assets(nodes)
+        .into_iter()
         .filter(|a| a["external"] == true)
     {
         let href = a["href"].as_str().unwrap();
@@ -230,7 +229,7 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
     }
     let mut defined = indexmap::IndexMap::<String, usize>::new();
     let mut references = indexmap::IndexSet::new();
-    for n in &nodes {
+    for n in nodes {
         let href = n
             .get_property_ns("href", "http://www.w3.org/1999/xlink")
             .filter(|s| !s.is_empty())
@@ -282,14 +281,14 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
             ));
         }
     }
-    let summary = registry.summary(id)?;
-    if let Some(viewbox) = summary["viewbox"].as_array() {
-        if viewbox[2].as_f64().unwrap() <= 0.0 || viewbox[3].as_f64().unwrap() <= 0.0 {
+    if let Some(viewbox) = svg.viewbox() {
+        if viewbox[2] <= 0.0 || viewbox[3] <= 0.0 {
             let locator = format!(
                 "[{}]",
                 viewbox
                     .iter()
-                    .map(|n| python_float(n.as_f64().unwrap()))
+                    .copied()
+                    .map(python_float)
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -300,7 +299,7 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
                 Some(locator),
             ));
         }
-    } else if let Some(raw) = root.get_property_no_ns("viewBox") {
+    } else if let Some(raw) = svg.root().get_property_no_ns("viewBox") {
         findings.push(finding(
             "viewbox_invalid",
             "error",
@@ -315,20 +314,19 @@ pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
             None,
         ));
     }
-    doctype(&document, &mut findings);
+    doctype(&svg.document, &mut findings);
     let errors = findings.iter().filter(|f| f["severity"] == "error").count();
     let warnings = findings
         .iter()
         .filter(|f| f["severity"] == "warning")
         .count();
-    Ok(
-        json!({"doc_id":id,"ok":errors==0,"findings":findings,"error_count":errors,"warning_count":warnings}),
-    )
+    json!({"doc_id":id,"ok":errors==0,"findings":findings,"error_count":errors,"warning_count":warnings})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xml;
     #[test]
     fn embedded_sizes_and_doctype_are_observable_without_fetching() {
         assert_eq!(data_size("data:image/png;base64,YWJj"), Some(3));

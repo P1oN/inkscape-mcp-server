@@ -172,11 +172,19 @@ fn color(raw: &str) -> Option<String> {
     Some(value)
 }
 
-pub(crate) fn object_ref(node: &Node) -> Option<Value> {
-    if matches!(
+fn is_object(node: &Node) -> bool {
+    !matches!(
         node.get_name().as_str(),
         "svg" | "defs" | "metadata" | "style" | "title" | "desc" | "namedview"
-    ) {
+    )
+}
+
+pub(crate) fn object_nodes(nodes: &[Node]) -> impl Iterator<Item = &Node> {
+    nodes.iter().filter(|node| is_object(node))
+}
+
+pub(crate) fn object_ref(node: &Node) -> Option<Value> {
+    if !is_object(node) {
         return None;
     }
     let id = node.get_property_no_ns("id").filter(|s| !s.is_empty())?;
@@ -192,7 +200,10 @@ pub(crate) fn object_info(node: &Node) -> Value {
     json!({"id":node.get_property_no_ns("id"),"tag":node.get_name(),"label":node.get_property_ns("label",INKSCAPE_NS),"has_style":(["style","fill","stroke"].iter().any(|a|node.get_property_no_ns(a).is_some_and(|s| !s.is_empty()))),"paint":paint(node),"is_layer":layer(node),"is_leaf":node.get_child_elements().is_empty(),"bbox":bbox(node)})
 }
 pub(crate) fn tree(root: Node) -> Value {
-    let nodes = elements(root);
+    tree_nodes(&elements(root))
+}
+
+fn tree_nodes(nodes: &[Node]) -> Value {
     let mut built = std::collections::HashMap::new();
     for node in nodes.iter().rev() {
         let children = node
@@ -206,52 +217,105 @@ pub(crate) fn tree(root: Node) -> Value {
 }
 
 pub fn resource(registry: &Registry, id: &str, leaf: &str) -> Result<Value, String> {
-    let entry = registry.entries.get(id).ok_or("document id not found")?;
-    let bytes =
-        registry
-            .workspace
-            .read(entry.root, &entry.working(), registry.workspace.max_input)?;
-    let document = crate::xml::parse(&bytes, registry.workspace.max_input)?;
-    let root = document
-        .get_root_element()
-        .ok_or("document could not be parsed safely")?;
-    let nodes = elements(root);
+    let svg = registry.parsed(id)?;
+    resource_nodes(&svg.nodes, id, leaf, registry.workspace.max_output)
+}
+
+pub(crate) fn assets(nodes: &[Node]) -> Vec<Value> {
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let external = |s: &str| !s.starts_with('#') && !s.to_lowercase().starts_with("data:");
+    for n in nodes {
+        let mut add = |kind: &str, href: &str| {
+            let href = href.trim();
+            if !href.is_empty() && seen.insert((kind.to_owned(), href.to_owned())) {
+                assets.push(json!({"kind":kind,"href":href,"external":external(href),"used_by":n.get_property_no_ns("id")}));
+            }
+        };
+        if let Some(href) = n
+            .get_property_ns("href", "http://www.w3.org/1999/xlink")
+            .filter(|s| !s.is_empty())
+            .or_else(|| n.get_property_no_ns("href"))
+        {
+            let name = n.get_name();
+            add(
+                if matches!(name.as_str(), "image" | "use") {
+                    &name
+                } else {
+                    "other"
+                },
+                &href,
+            );
+        }
+        for a in ["style", "fill", "stroke", "mask", "clip-path", "filter"] {
+            if let Some(v) = n.get_property_no_ns(a) {
+                for c in URL.captures_iter(&v) {
+                    if external(c[1].trim()) {
+                        add("other", &c[1]);
+                    }
+                }
+            }
+        }
+    }
+
+    assets
+}
+
+pub(crate) type FontFamilies = indexmap::IndexMap<String, (usize, Option<String>)>;
+
+pub(crate) fn font_families(nodes: &[Node]) -> FontFamilies {
+    let mut families = FontFamilies::new();
+    for n in nodes {
+        let values = if n.get_name() == "style" {
+            FONT.captures_iter(&own_text(n))
+                .map(|c| c[1].to_owned())
+                .collect::<Vec<_>>()
+        } else {
+            [
+                declarations(n).get("font-family").cloned(),
+                n.get_property_no_ns("font-family"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        for value in values {
+            for part in value.split(',') {
+                let family = part.trim().trim_matches(['\'', '"']).trim();
+                if !family.is_empty() {
+                    families
+                        .entry(family.to_owned())
+                        .or_insert((0, n.get_property_no_ns("id")))
+                        .0 += 1;
+                }
+            }
+        }
+    }
+
+    families
+}
+
+fn resource_nodes(nodes: &[Node], id: &str, leaf: &str, limit: usize) -> Result<Value, String> {
     match leaf {
-        "tree" => Ok(json!({"doc_id":id,"root":tree(nodes[0].clone())})),
+        "tree" => Ok(json!({"doc_id":id,"root":tree_nodes(nodes)})),
         "layers" => Ok(
             json!({"doc_id":id,"layers":nodes.iter().filter(|n|layer(n)).map(|n| {
             let d=declarations(n);
             json!({"id":n.get_property_no_ns("id"),"label":n.get_property_ns("label",INKSCAPE_NS),"visible":d.get("display").map(String::as_str)!=Some("none") && d.get("visibility").map(String::as_str)!=Some("hidden"),"locked":n.get_property_ns("insensitive","http://sodipodi.sourceforge.net/DTD/sodipodi-0.0.dtd").as_deref()==Some("true"),"num_children":n.get_child_elements().len()})
         }).collect::<Vec<_>>()}),
         ),
-        "objects" | "refs" => {
-            let objects = nodes
-                .iter()
-                .filter(|n| {
-                    !matches!(
-                        n.get_name().as_str(),
-                        "svg" | "defs" | "metadata" | "style" | "title" | "desc" | "namedview"
-                    )
-                })
-                .filter_map(|n| {
-                    if leaf == "refs" {
-                        object_ref(n)
-                    } else {
-                        Some(object_info(n))
-                    }
-                })
-                .collect::<Vec<_>>();
-            if leaf == "refs" {
-                Ok(json!(objects))
-            } else {
-                Ok(json!({"doc_id":id,"objects":objects}))
-            }
+        "refs" => Ok(json!(
+            nodes.iter().filter_map(object_ref).collect::<Vec<_>>()
+        )),
+        "objects" => {
+            let objects = object_nodes(nodes).map(object_info).collect::<Vec<_>>();
+            Ok(json!({"doc_id":id,"objects":objects}))
         }
         "styles" => {
-            let mut colors = Vec::new();
+            let mut colors = indexmap::IndexSet::new();
             let mut inline = 0;
             let mut rules = 0;
-            for n in &nodes {
+            for n in nodes {
                 if n.get_name() == "style" {
                     rules += COMMENT.replace_all(&own_text(n), "").matches('{').count();
                     continue;
@@ -269,88 +333,22 @@ pub fn resource(registry: &Registry, id: &str, leaf: &str) -> Result<Value, Stri
                 .into_iter()
                 .flatten()
                 {
-                    if let Some(c) = color(&v)
-                        && !colors.contains(&c)
-                    {
-                        colors.push(c);
+                    if let Some(c) = color(&v) {
+                        colors.insert(c);
                     }
                 }
             }
             Ok(
-                json!({"doc_id":id,"colors":colors,"inline_style_count":inline,"css_rule_count":rules}),
+                json!({"doc_id":id,"colors":colors.into_iter().collect::<Vec<_>>(),"inline_style_count":inline,"css_rule_count":rules}),
             )
         }
-        "assets" => {
-            let mut assets = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let external = |s: &str| !s.starts_with('#') && !s.to_lowercase().starts_with("data:");
-            for n in &nodes {
-                let mut add = |kind: &str, href: &str| {
-                    let href = href.trim();
-                    if !href.is_empty() && seen.insert((kind.to_owned(), href.to_owned())) {
-                        assets.push(json!({"kind":kind,"href":href,"external":external(href),"used_by":n.get_property_no_ns("id")}));
-                    }
-                };
-                if let Some(href) = n
-                    .get_property_ns("href", "http://www.w3.org/1999/xlink")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| n.get_property_no_ns("href"))
-                {
-                    let name = n.get_name();
-                    add(
-                        if matches!(name.as_str(), "image" | "use") {
-                            &name
-                        } else {
-                            "other"
-                        },
-                        &href,
-                    );
-                }
-                for a in ["style", "fill", "stroke", "mask", "clip-path", "filter"] {
-                    if let Some(v) = n.get_property_no_ns(a) {
-                        for c in URL.captures_iter(&v) {
-                            if external(c[1].trim()) {
-                                add("other", &c[1]);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(json!({"doc_id":id,"assets":assets}))
-        }
+        "assets" => Ok(json!({"doc_id":id,"assets":assets(nodes)})),
         "fonts" => {
-            let mut families: indexmap::IndexMap<String, (usize, Option<String>)> =
-                indexmap::IndexMap::new();
-            for n in &nodes {
-                let values = if n.get_name() == "style" {
-                    FONT.captures_iter(&own_text(n))
-                        .map(|c| c[1].to_owned())
-                        .collect::<Vec<_>>()
-                } else {
-                    [
-                        declarations(n).get("font-family").cloned(),
-                        n.get_property_no_ns("font-family"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect()
-                };
-                for value in values {
-                    for part in value.split(',') {
-                        let family = part.trim().trim_matches(['\'', '"']).trim();
-                        if !family.is_empty() {
-                            families
-                                .entry(family.to_owned())
-                                .or_insert((0, n.get_property_no_ns("id")))
-                                .0 += 1;
-                        }
-                    }
-                }
-            }
+            let families = font_families(nodes);
             let installed = if families.is_empty() {
                 None
             } else {
-                crate::fonts::installed(registry.workspace.max_output)
+                crate::fonts::installed(limit)
             };
             let fonts = families
                 .into_iter()
@@ -371,12 +369,12 @@ pub fn resource(registry: &Registry, id: &str, leaf: &str) -> Result<Value, Stri
 }
 
 pub fn document(registry: &Registry, id: &str) -> Result<Value, String> {
-    Ok(
-        json!({"summary":registry.summary(id)?,"tree":resource(registry,id,"tree")?,
-        "layers":resource(registry,id,"layers")?,"styles":resource(registry,id,"styles")?,
-        "fonts":resource(registry,id,"fonts")?,"assets":resource(registry,id,"assets")?,
-        "objects":resource(registry,id,"refs")?}),
-    )
+    let svg = registry.parsed(id)?;
+    let read = |leaf| resource_nodes(&svg.nodes, id, leaf, registry.workspace.max_output);
+    Ok(json!({"summary":svg.summary(id),"tree":read("tree")?,
+        "layers":read("layers")?,"styles":read("styles")?,
+        "fonts":read("fonts")?,"assets":read("assets")?,
+        "objects":read("refs")?}))
 }
 
 pub fn own_text(node: &Node) -> String {

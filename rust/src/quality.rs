@@ -1,26 +1,18 @@
 //! Validation, quantitative metrics and shared read-only optimization/structure analysis.
 use crate::{
-    collection,
-    document::{Registry, elements},
-    editability, fonts, inspect, optimization_analysis, validate, xml,
+    collection, document::Registry, editability, fonts, inspect, optimization_analysis, validate,
 };
 use serde_json::{Value, json};
 fn one(registry: &Registry, id: &str, options: &Value) -> Result<Value, String> {
-    let report = validate::document(registry, id)?;
-    let summary = registry.summary(id)?;
-    let entry = registry.entries.get(id).ok_or("document id not found")?;
-    let bytes =
-        registry
-            .workspace
-            .read(entry.root, &entry.working(), registry.workspace.max_input)?;
-    let doc = xml::parse(&bytes, registry.workspace.max_input)?;
-    let root = doc
-        .get_root_element()
-        .ok_or("document could not be parsed safely")?;
-    let nodes = elements(root.clone());
+    let svg = registry.parsed(id)?;
+    let root = svg.root();
+    let nodes = &svg.nodes;
+    let families = inspect::font_families(nodes);
+    let report = validate::report(&svg, id, &families, registry.workspace.max_output);
+    let summary = svg.summary(id);
     let mut raster_count = 0;
     let mut raster_bytes = 0;
-    for n in &nodes {
+    for n in nodes {
         if n.get_name() == "image"
             && let Some(href) = n
                 .get_property_ns("href", "http://www.w3.org/1999/xlink")
@@ -32,12 +24,9 @@ fn one(registry: &Registry, id: &str, options: &Value) -> Result<Value, String> 
             raster_bytes += size;
         }
     }
-    let font_report = inspect::resource(registry, id, "fonts")?;
-    let referenced = font_report["fonts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|f| f["family"].as_str())
+    let referenced = families
+        .keys()
+        .map(String::as_str)
         .map(str::trim)
         .filter(|f| !f.is_empty() && !fonts::generic(f))
         .collect::<Vec<_>>();
@@ -56,7 +45,12 @@ fn one(registry: &Registry, id: &str, options: &Value) -> Result<Value, String> 
     let vb = summary["viewbox"].as_array();
     let width = vb.map(|v| v[2].clone()).unwrap_or(Value::Null);
     let height = vb.map(|v| v[3].clone()).unwrap_or(Value::Null);
-    let viewbox = json!({"present":vb.is_some(),"valid":width.as_f64().is_some_and(|w|w>0.)&&height.as_f64().is_some_and(|h|h>0.),"width":width,"height":height});
+    let viewbox = json!({
+        "present": root.get_property_no_ns("viewBox").is_some(),
+        "valid": width.as_f64().is_some_and(|w| w > 0.) && height.as_f64().is_some_and(|h| h > 0.),
+        "width": width,
+        "height": height
+    });
     let counts = optimization_analysis::counts(root.clone());
     let messages = [
         (
@@ -84,7 +78,7 @@ fn one(registry: &Registry, id: &str, options: &Value) -> Result<Value, String> 
         + report["warning_count"].as_u64().unwrap() * 5
         + counts.iter().map(|n| (*n).min(5) as u64).sum::<u64>();
     Ok(
-        json!({"doc_id":id,"ok":report["ok"],"score":100u64.saturating_sub(penalty),"findings":report["findings"],"error_count":report["error_count"],"warning_count":report["warning_count"],"metrics":{"object_count":summary["num_objects"],"node_count":nodes.len(),"layer_count":summary["num_layers"],"embedded_raster_count":raster_count,"embedded_raster_bytes":raster_bytes,"font_coverage":coverage,"viewbox":viewbox},"opportunities":opportunities,"editability":editability::analyze(root,options)?}),
+        json!({"doc_id":id,"ok":report["ok"],"score":100u64.saturating_sub(penalty),"findings":report["findings"],"error_count":report["error_count"],"warning_count":report["warning_count"],"metrics":{"object_count":summary["num_objects"],"node_count":nodes.len(),"layer_count":summary["num_layers"],"embedded_raster_count":raster_count,"embedded_raster_bytes":raster_bytes,"font_coverage":coverage,"viewbox":viewbox},"opportunities":opportunities,"editability":editability::analyze(root.clone(),options)?}),
     )
 }
 fn report(registry: &Registry, tool: &str, args: &Value) -> Result<Value, String> {
@@ -123,6 +117,37 @@ pub fn apply(registry: &Registry, tool: &str, args: &Value) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewbox_presence_is_independent_of_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry {
+            workspace: crate::workspace::Workspace {
+                roots: vec![dir.path().canonicalize().unwrap()],
+                max_input: 4096,
+                max_output: 16384,
+            },
+            entries: indexmap::IndexMap::new(),
+        };
+        for (attr, present, valid, width, height) in [
+            ("", false, false, None, None),
+            ("viewBox=''", true, false, None, None),
+            ("viewBox='bad'", true, false, None, None),
+            ("viewBox='0 0 1e999 1'", true, false, None, None),
+            ("viewBox='0 0 -1 2'", true, false, Some(-1.0), Some(2.0)),
+            ("viewBox='0 0 3 4'", true, true, Some(3.0), Some(4.0)),
+        ] {
+            std::fs::write(dir.path().join("source.svg"), format!("<svg {attr}/>")).unwrap();
+            let opened = registry.open(&json!({"path":"source.svg"})).unwrap();
+            let report = apply(&registry, "quality_report", &opened).unwrap();
+            assert_eq!(
+                report["metrics"]["viewbox"],
+                json!({"present":present,"valid":valid,"width":width,"height":height}),
+                "{attr}"
+            );
+        }
+    }
+
     #[test]
     fn single_and_set_output_cap_refuse_without_mutation_or_history() {
         let dir = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@ const PERSIST_HINT: &str = "Edits apply to a working copy — your original file
 thread_local! {
     static BEFORE_REGISTRY_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_RELOAD_WORKING_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_PARSE_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -229,10 +230,9 @@ impl Registry {
     ) -> Result<Value, String> {
         // Validate before creating directories, copies or the registry entry.
         // A refused open must not leave an unusable managed document behind.
-        let document = xml::parse(&bytes, self.workspace.max_input)
-            .map_err(|message| format!("Error calling tool '{tool}': {message}"))?;
-        let mut result_summary = summary("", &document)
-            .map_err(|message| format!("Error calling tool '{tool}': {message}"))?;
+        let mut result_summary = ParsedSvg::parse(&bytes, self.workspace.max_input)
+            .map_err(|message| format!("Error calling tool '{tool}': {message}"))?
+            .summary("");
         let entry = Entry::new(root, source);
         self.seed_entry(&entry, &bytes)?;
         let id = entry.id;
@@ -312,13 +312,18 @@ impl Registry {
         Ok(())
     }
 
-    pub fn summary(&self, id: &str) -> Result<Value, String> {
+    pub(crate) fn working_bytes(&self, id: &str) -> Result<Vec<u8>, String> {
         let entry = self.entries.get(id).ok_or("document id not found")?;
-        let bytes = self
-            .workspace
-            .read(entry.root, &entry.working(), self.workspace.max_input)?;
-        let document = xml::parse(&bytes, self.workspace.max_input)?;
-        summary(id, &document)
+        self.workspace
+            .read(entry.root, &entry.working(), self.workspace.max_input)
+    }
+
+    pub(crate) fn parsed(&self, id: &str) -> Result<ParsedSvg, String> {
+        ParsedSvg::parse(&self.working_bytes(id)?, self.workspace.max_input)
+    }
+
+    pub fn summary(&self, id: &str) -> Result<Value, String> {
+        Ok(self.parsed(id)?.summary(id))
     }
 
     pub fn reload(&self, arguments: &Value) -> Result<Value, String> {
@@ -350,8 +355,7 @@ impl Registry {
         };
         let bytes = replacement.as_deref().unwrap_or(&previous_original);
         // Refuse malformed replacement before overwriting either managed copy.
-        let parsed = xml::parse(bytes, self.workspace.max_input)?;
-        let result_summary = summary(id, &parsed)?;
+        let result_summary = ParsedSvg::parse(bytes, self.workspace.max_input)?.summary(id);
         // The directory name may have been reused while parsing or syncing.
         // Check ownership before staging and again just before each rename.
         let write_locked = |path: &Path, data: &[u8]| {
@@ -405,67 +409,94 @@ pub fn elements(root: Node) -> Vec<Node> {
     inkscape_mcp_rust::helper_svg::elements(root)
 }
 
-fn summary(id: &str, document: &Document) -> Result<Value, String> {
-    let root = document
-        .get_root_element()
-        .ok_or("document could not be parsed safely")?;
-    let nodes = elements(root.clone());
-    let width = root.get_property_no_ns("width");
-    let units = root
-        .get_property_ns("document-units", INKSCAPE_NS)
-        .or_else(|| root.get_property_ns("document-units", SODIPODI_NS))
-        .or_else(|| {
-            width.as_ref().and_then(|value| {
-                let trimmed = value.trim();
-                let suffix: String = trimmed
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_ascii_lowercase() || *c == '%')
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                (!suffix.is_empty()).then_some(suffix)
-            })
+/// A single read-only parse for a report. Keep the document alive for its node
+/// handles and never retain either across requests or DOM mutations.
+pub(crate) struct ParsedSvg {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) document: Document,
+}
+
+impl ParsedSvg {
+    pub(crate) fn parse(bytes: &[u8], limit: usize) -> Result<Self, String> {
+        let document = xml::parse(bytes, limit)?;
+        let root = document
+            .get_root_element()
+            .ok_or("document could not be parsed safely")?;
+        #[cfg(test)]
+        AFTER_PARSE_TEST.with(|hook| {
+            if let Some(action) = hook.borrow_mut().take() {
+                action();
+            }
         });
-    let viewbox = root.get_property_no_ns("viewBox").and_then(|value| {
-        let numbers: Result<Vec<f64>, _> = value
+        Ok(Self {
+            nodes: elements(root),
+            document,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Node {
+        &self.nodes[0]
+    }
+
+    pub(crate) fn viewbox(&self) -> Option<[f64; 4]> {
+        let raw = self.root().get_property_no_ns("viewBox")?;
+        let mut parts = raw
             .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .collect();
-        numbers.ok().filter(|v| v.len() == 4)
-    });
-    let page_count = nodes
-        .iter()
-        .filter(|n| {
-            n.get_name() == "page"
-                && n.get_namespace()
-                    .is_some_and(|ns| ns.get_href() == INKSCAPE_NS)
-        })
-        .count()
-        .max(1);
-    let num_objects = nodes
-        .iter()
-        .filter(|n| {
-            !matches!(
-                n.get_name().as_str(),
-                "svg" | "defs" | "metadata" | "style" | "title" | "desc" | "namedview"
-            )
-        })
-        .count();
-    let num_layers = nodes
-        .iter()
-        .filter(|n| {
-            n.get_name() == "g"
-                && n.get_property_ns("groupmode", INKSCAPE_NS).as_deref() == Some("layer")
-        })
-        .count();
-    Ok(
+            .filter(|s| !s.is_empty());
+        let mut values = [0.0; 4];
+        for value in &mut values {
+            *value = parts
+                .next()?
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())?;
+        }
+        parts.next().is_none().then_some(values)
+    }
+
+    pub(crate) fn summary(&self, id: &str) -> Value {
+        let root = self.root();
+        let nodes = &self.nodes;
+        let width = root.get_property_no_ns("width");
+        let units = root
+            .get_property_ns("document-units", INKSCAPE_NS)
+            .or_else(|| root.get_property_ns("document-units", SODIPODI_NS))
+            .or_else(|| {
+                width.as_ref().and_then(|value| {
+                    let trimmed = value.trim();
+                    let suffix: String = trimmed
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_lowercase() || *c == '%')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    (!suffix.is_empty()).then_some(suffix)
+                })
+            });
+        let viewbox = self.viewbox();
+        let page_count = nodes
+            .iter()
+            .filter(|n| {
+                n.get_name() == "page"
+                    && n.get_namespace()
+                        .is_some_and(|ns| ns.get_href() == INKSCAPE_NS)
+            })
+            .count()
+            .max(1);
+        let num_objects = crate::inspect::object_nodes(nodes).count();
+        let num_layers = nodes
+            .iter()
+            .filter(|n| {
+                n.get_name() == "g"
+                    && n.get_property_ns("groupmode", INKSCAPE_NS).as_deref() == Some("layer")
+            })
+            .count();
         json!({"doc_id":id,"width":width,"height":root.get_property_no_ns("height"),"units":units,
         "viewbox":viewbox,"page_count":page_count,"num_objects":num_objects,
-        "num_layers":num_layers,"root_tag":root.get_name()}),
-    )
+        "num_layers":num_layers,"root_tag":root.get_name()})
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +515,88 @@ mod tests {
             entries: indexmap::IndexMap::new(),
         };
         (dir, registry)
+    }
+
+    #[test]
+    fn each_report_uses_one_working_copy_even_if_replaced_after_parse() {
+        let (dir, mut registry) = fixture();
+        let before = b"<svg viewBox='0 0 20 20'><rect id='r' fill='red'/></svg>";
+        let after =
+            b"<svg viewBox='0 0 -1 20'><image id='i' href='new.png'/><circle id='i'/></svg>";
+        fs::write(dir.path().join("source.svg"), before).unwrap();
+        let opened = registry.open(&json!({"path":"source.svg"})).unwrap();
+        let id = opened["doc_id"].as_str().unwrap();
+        let working = dir.path().join(registry.entries[id].working());
+        let inspect = || crate::inspect::document(&registry, id);
+        let validate = || crate::validate::document(&registry, id);
+        let quality = || crate::quality::apply(&registry, "quality_report", &opened);
+        let mut inconsistent = Vec::new();
+        for (name, report) in [
+            ("inspect", &inspect as &dyn Fn() -> Result<Value, String>),
+            ("validate", &validate),
+            ("quality", &quality),
+        ] {
+            fs::write(&working, before).unwrap();
+            let expected = report().unwrap();
+            let path = working.clone();
+            AFTER_PARSE_TEST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || fs::write(path, after).unwrap()));
+            });
+            if report().unwrap() != expected {
+                inconsistent.push(name);
+            }
+            assert_eq!(fs::read(&working).unwrap(), after);
+            assert_ne!(report().unwrap(), expected);
+        }
+        assert!(inconsistent.is_empty(), "mixed versions: {inconsistent:?}");
+    }
+
+    #[test]
+    fn inspection_matches_resources_and_preserves_first_use_order() {
+        let (dir, mut registry) = fixture();
+        fs::write(
+            dir.path().join("source.svg"),
+            br##"<svg viewBox="0 0 20 20">
+                <rect id="r" style="fill:#fed;stroke:#abc"/>
+                <image id="i" href="example.png" fill="#ffeedd"/>
+                <text id="t" fill="red" font-family="serif">hello</text>
+            </svg>"##,
+        )
+        .unwrap();
+        let opened = registry.open(&json!({"path":"source.svg"})).unwrap();
+        let id = opened["doc_id"].as_str().unwrap();
+        let report = crate::inspect::document(&registry, id).unwrap();
+        assert_eq!(report["summary"], opened["summary"]);
+        for leaf in ["tree", "layers", "styles", "fonts", "assets"] {
+            assert_eq!(
+                report[leaf],
+                crate::inspect::resource(&registry, id, leaf).unwrap()
+            );
+        }
+        assert_eq!(
+            report["styles"]["colors"],
+            json!(["#ffeedd", "#aabbcc", "red"])
+        );
+        assert_eq!(report["assets"]["assets"][0]["used_by"], "i");
+        assert_eq!(report["fonts"]["fonts"][0]["used_by"], "t");
+        assert_eq!(report["objects"][2]["text"], "hello");
+    }
+
+    #[test]
+    fn non_finite_viewbox_is_a_validation_error() {
+        let (dir, mut registry) = fixture();
+        for raw in ["0 0 1e999 20", "0 0 10 NaN", "-inf 0 10 20"] {
+            fs::write(
+                dir.path().join("bad.svg"),
+                format!("<svg viewBox='{raw}'/>"),
+            )
+            .unwrap();
+            let opened = registry.open(&json!({"path":"bad.svg"})).unwrap();
+            let report =
+                crate::validate::document(&registry, opened["doc_id"].as_str().unwrap()).unwrap();
+            assert_eq!(report["findings"][0]["code"], "viewbox_invalid");
+            assert_eq!(report["findings"][0]["locator"], raw);
+        }
     }
 
     #[test]
