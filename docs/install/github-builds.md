@@ -1,12 +1,13 @@
 # Download a GitHub build for Apple Silicon
 
-The current signed prerelease is
-[v0.1.7](https://github.com/P1oN/inkscape-mcp-server/releases/tag/v0.1.7).
-Download **Inkscape-MCP-Manager.dmg** for Apple Silicon macOS 15+ with Inkscape 1.4+,
-open the Manager, select clients/workspace, review installation, then reconnect clients.
-It includes an offline runtime. Developer ID Team `DN263AX69U`, Accepted Runtime,
-Manager and DMG notarizations, and final package/installer/update/concurrent-startup
-checks are recorded in [release evidence](../history/reports/v0.1.7-signed-release.md).
+Open [GitHub Releases](https://github.com/P1oN/inkscape-mcp-server/releases)
+and download **Inkscape-MCP-Manager.dmg** and its matching checksum from the
+newest signed prerelease. The Manager includes an offline runtime for Apple
+Silicon macOS 15+ with Inkscape 1.4+. Open the Manager, select clients and a
+workspace, review installation, then reconnect clients.
+Use the evidence attached to the selected release to check its build and signing
+identity. The [v0.1.7 verification record](../history/reports/v0.1.7-signed-release.md)
+documents an earlier build.
 Browser-quarantined installation on another Mac remains an outstanding acceptance gate.
 Source and component archives are advanced downloads; the commands below describe
 historical archive installation and CI artifacts.

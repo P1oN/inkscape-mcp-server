@@ -10,6 +10,7 @@ These records explain implemented architecture decisions. Detailed milestones an
 | [Owned managed GUI and guarded edits](managed-gui-ownership.md) | Accepted; bounded integration remains experimental |
 | [Shared vector guidance and explicit advisory roles](editable-vector-authoring.md) | Accepted; authoring merged in PR #9 |
 | [Identity and publication in headless edits](headless-document-integrity.md) | Implemented in the Rust server |
+| [Consistent reports and file delivery](reports-and-delivery.md) | Implemented in the Rust server |
 
 For a new architectural change, record context, decision, consequences, validation limits and
 links to the implementation. Keep execution logs and completed task checklists in history.
